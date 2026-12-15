@@ -203,7 +203,7 @@ def rank(lead: Dict[str, Any], allowed: List[str], stated: Optional[str] = None,
         return None
     m = _load()
     k = k or int(m.get("policy_k", 3))
-    cands = [(CODE_TO_P[c], c) for c in allowed if c in CODE_TO_P]
+    cands = [(CODE_TO_P[c], c) for c in allowed if c in CODE_TO_P and CODE_TO_P[c] in pred]      # a model trained before a program existed (FDE before Sep 2026) has no score for it: skip it
     if not cands:
         return None
     cands.sort(key=lambda pc: -pred[pc[0]]["enrol"])

@@ -5,7 +5,8 @@ import re
 from typing import Optional, Dict, Any, List
 
 DATA_DIR = os.getenv("DATA_DIR", os.path.join(os.path.dirname(os.path.dirname(__file__)), 'output'))
-DB_PATH = os.getenv("DATABASE_PATH", os.path.join(DATA_DIR, 'leads_store.db'))
+# On Vercel the project folder is read-only; only /tmp is writable (and it is wiped between instances).
+DB_PATH = os.getenv("DATABASE_PATH") or (os.path.join('/tmp', 'leads_store.db') if os.getenv('VERCEL') else os.path.join(DATA_DIR, 'leads_store.db'))
 
 def get_connection():
     os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)

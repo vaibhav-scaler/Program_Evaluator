@@ -78,7 +78,8 @@ async def startup_event():
             except Exception:
                 pass
                 
-    asyncio.create_task(poll_watched_csv_loop())
+    if not os.getenv("VERCEL"):               # a serverless function cannot keep a background loop running
+        asyncio.create_task(poll_watched_csv_loop())
 
 @app.get("/health")
 @app.get("/api/health")

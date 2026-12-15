@@ -26,7 +26,10 @@ _synced_leads_count: int = 0
 
 def ensure_data_dir_exists():
     """Ensures the data directory exists."""
-    os.makedirs(DATA_DIR, exist_ok=True)
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+    except OSError:
+        pass                                  # read-only host (for example Vercel): there is no watched folder to create
 
 def get_all_csv_paths() -> List[str]:
     """

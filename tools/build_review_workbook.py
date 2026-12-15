@@ -395,7 +395,8 @@ def write_heldout(wb, path=None):
                 {5: PCT, 6: PCT, 7: PCT, 8: "0.0", 9: "0.0", 10: "+0.0;-0.0;0.0"})
         last = r0 + len(res)
         note(ws, last + 1, "Expected refunds use each program's refund rate from the cohorts before the test months, so the comparison is not judged on its own data. "
-             "Across these tests the tool's Recommended program does not reliably lower refunds: it avoids refunds in some tests and adds them in others.", 10, 44)
+             "In these tests selling the tool's Recommended program would avoid a small number of refunds on paper (about 0.7 to 1.0 percentage points, because it leans to programs with lower refund rates). "
+             "The refund rates of learners who actually bought the Recommended program are within noise of everyone else's, so this is not proof that following it lowers refunds.", 10, 52)
         last += 1
     note(ws, last + 2, "HONEST STATEMENT: the tool shows the programs a lead is likely to take, with the refund record of each program beside them. "
          "It does not yet show that following its recommendation lowers refunds. Which program is sold moves the refund rate only a little (program rates run from about 17% to 25%).", 10, 48)
