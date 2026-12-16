@@ -112,3 +112,19 @@ The tools need Metabase access. Install their extra packages with `pip install -
 ├── web/index.html                # counselor desk
 └── output/                       # precomputed refund history (the SQLite file lives here too, git-ignored)
 ```
+
+## Saving leads in Supabase (Postgres)
+
+By default the app saves looked-up leads in a local SQLite file. On Vercel that file is temporary, so use Supabase:
+
+1. Create a Supabase project and keep the database password.
+2. In the SQL editor, run `supabase_setup.sql` (optional: the app creates the table itself, but the script also turns on Row Level Security).
+3. Project Settings, Database, Connection string: copy the **Transaction pooler** string (port 6543) and put your password in it.
+4. In Vercel, add it as the environment variable `DATABASE_URL` (Production, Sensitive) and redeploy.
+5. Check `<app url>/api/storage/status`. It should show `"backend":"postgres"` and `"ok":true`.
+
+With `DATABASE_URL` unset the app keeps using SQLite as before. To go back, remove the variable and redeploy.
+
+On Vercel, an email-only bulk upload is sent from the page in batches of 200 emails and the results are read back from the database in pages.
+Locally you can try the same flow with `BATCHED_EMAIL_LOOKUP=1`.
+`ENABLE_BULK_INGEST` is not supported with `DATABASE_URL`.

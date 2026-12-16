@@ -1538,6 +1538,67 @@ table { width: 100%; border-collapse: collapse; }
       }
     }
 
+    // Email-only upload on a serverless host: send the emails in small batches (each is one short request), then fetch the results.
+    async function runEmailBatches(start) {
+      setEvalStage(1, 'completed'); setEvalStage(2, 'active');
+      const emails = start.emails || [];
+      const total = emails.length || 1;
+      const size = Math.max(1, start.batch_size || 200);
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+      const notFound = [];
+      let done = 0;
+      setEvalProgress(8, `Looking up ${total.toLocaleString()} emails in Metabase`);
+      for (let i = 0; i < emails.length; i += size) {
+        const batch = emails.slice(i, i + size);
+        let ok = false, lastErr = '';
+        for (let attempt = 1; attempt <= 3 && !ok; attempt++) {
+          try {
+            const r = await fetch('/api/lookup-batch', {
+              method: 'POST', headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ emails: batch, filename: start.filename, first: i === 0, offset: i })
+            });
+            const j = await r.json().catch(() => ({}));
+            if (!r.ok) {
+              lastErr = j.detail || `HTTP ${r.status}`;
+              if (r.status === 400 || r.status === 413) break;      // retrying will not help
+              await sleep(1500 * attempt);
+              continue;
+            }
+            (j.not_found || []).forEach((e) => notFound.push(e));
+            ok = true;
+          } catch (e) {
+            lastErr = 'could not reach the server';
+            await sleep(1500 * attempt);
+          }
+        }
+        if (!ok) {
+          setEvalProgress(0, 'Lookup error');
+          notify(`Lookup stopped after ${done.toLocaleString()} of ${total.toLocaleString()} emails: ${lastErr}`);
+          return null;
+        }
+        done += batch.length;
+        setEvalProgress(8 + 80 * Math.min(1, done / total), `Looked up ${done.toLocaleString()} of ${total.toLocaleString()} emails`);
+      }
+      setEvalProgress(92, 'Preparing results');
+      try {
+        const r = await fetch('/api/lookup-batch/finish', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ filename: start.filename, stats: start.stats || {}, invalid_count: start.invalid_count || 0, not_found: notFound })
+        });
+        const j = await r.json().catch(() => ({}));
+        if (!r.ok || j.status === 'error') {
+          setEvalProgress(0, 'Lookup error');
+          notify('Lookup failed: ' + (j.detail || `HTTP ${r.status}`));
+          return null;
+        }
+        return j;
+      } catch (e) {
+        setEvalProgress(0, 'Lookup error');
+        notify('Lookup failed: could not reach the server.');
+        return null;
+      }
+    }
+
     function resetDropzone() {
       const t = document.getElementById('dropzone-status-title');
       if (t) t.innerText = 'Drop a CSV or XLSX file here';
@@ -1652,7 +1713,12 @@ table { width: 100%; border-collapse: collapse; }
           // email-only file: the server looks the leads up in Metabase in the background
           data = await pollEmailLookup(data);
           if (!data) { resetDropzone(); return; }
+        } else if (data.status === 'batches') {
+          // serverless host: the page sends the emails in small batches
+          data = await runEmailBatches(data);
+          if (!data) { resetDropzone(); return; }
         }
+        activeUploadSource = data.source || '';
 
         if (data.status === 'success' && data.leads && data.leads.length > 0) {
           allLeads = data.leads;
@@ -2790,7 +2856,7 @@ table { width: 100%; border-collapse: collapse; }
           });
         } else {
           // Direct fast stream from database containing all 20,000+ evaluated leads
-          resp = await fetch(`/api/export?format=${format}`);
+          resp = await fetch(`/api/export?format=${format}${sourceQuery()}`);
         }
 
         if (!resp.ok) {
@@ -2829,6 +2895,8 @@ table { width: 100%; border-collapse: collapse; }
     }
 
     let totalServerLeadsCount = 0;
+    let activeUploadSource = '';   // set when the results of one upload are read back from the database
+    const sourceQuery = () => (activeUploadSource ? '&source=' + encodeURIComponent(activeUploadSource) : '');
 
     function updateLoadMoreButtonVisibility() {
       const btn = document.getElementById('btn-load-more');
@@ -2853,7 +2921,7 @@ table { width: 100%; border-collapse: collapse; }
       try {
         while (allLeads.length < totalServerLeadsCount) {
           const offset = allLeads.length;
-          const resp = await fetch(`/api/leads/more?offset=${offset}&limit=1000`);
+          const resp = await fetch(`/api/leads/more?offset=${offset}&limit=1000${sourceQuery()}`);
           if (!resp.ok) break;
           const data = await resp.json();
           if (!data || data.status !== 'success' || !data.leads || data.leads.length === 0) break;
@@ -2886,7 +2954,7 @@ table { width: 100%; border-collapse: collapse; }
 
       try {
         const offset = allLeads.length;
-        const resp = await fetch(`/api/leads/more?offset=${offset}&limit=1000`);
+        const resp = await fetch(`/api/leads/more?offset=${offset}&limit=1000${sourceQuery()}`);
         if (!resp.ok) throw new Error('Failed to fetch next leads chunk');
         const data = await resp.json();
 

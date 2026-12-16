@@ -3084,7 +3084,7 @@ def _measured_confidence(res):
             card['confidence_basis'] = 'measured'
             if key == 'primary':
                 card['confidence_tier'] = 'High' if pct >= HIGH_RIGHT else ('Mid' if pct >= MID_RIGHT else 'Low')
-                card['confidence_label'] = f"Right about {pct}% of the time for leads like this"
+                card['confidence_label'] = f"Bought by about {pct}% of leads like this"
             else:
                 card['confidence_tier'] = 'Mid' if pct >= 20 else 'Low'
                 card['confidence_label'] = f"Bought by about {pct}% of leads like this"

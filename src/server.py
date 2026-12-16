@@ -13,7 +13,8 @@ from .evaluator import evaluate_lead_profile
 from .market_intelligence import get_all_curricula_catalog
 from .lead_store import (
     init_db, save_evaluated_lead, bulk_save_evaluated_leads,
-    find_lead_by_query, get_recent_leads, get_total_leads_count, get_connection
+    find_lead_by_query, get_recent_leads, get_total_leads_count, get_connection,
+    fetch_export_rows, get_storage_info, USE_PG
 )
 import asyncio
 from starlette.concurrency import run_in_threadpool
@@ -45,7 +46,9 @@ app = FastAPI(title="Scaler Program Evaluator - Sales Decision Engine")
 
 # Bulk all-batch ingest/evaluation is an offline analysis tool (multi-GB, long-running). It is OFF by default so it
 # can never run on a small/free host; enable it only on a machine that has the disk and memory for it.
-if os.getenv("ENABLE_BULK_INGEST", "0") == "1":
+if os.getenv("ENABLE_BULK_INGEST", "0") == "1" and USE_PG:
+    print("ENABLE_BULK_INGEST is not supported with DATABASE_URL (Postgres); it stays off.")
+elif os.getenv("ENABLE_BULK_INGEST", "0") == "1":
     from .mb_ingest import router as mb_ingest_router
     app.include_router(mb_ingest_router)
 
@@ -182,6 +185,14 @@ async def serve_index():
 # ---------------------------------------------------------------------------------------------
 MAX_UPLOAD_ROWS = int(os.getenv("MAX_UPLOAD_ROWS", "10000"))   # ~180 MB peak RAM at 10k rows (measured); 50k rows exceeds 512 MB
 MAX_UPLOAD_MB = int(os.getenv("MAX_UPLOAD_MB", "25"))
+# On Vercel every request is a short-lived function: no background threads, nothing kept in memory between requests, and
+# responses are capped at about 4.5 MB. So an email-only upload is sent in small batches by the page, and the results are
+# read back from the database in small pages.
+SERVERLESS = bool(os.getenv("VERCEL"))
+BATCHED_LOOKUP = SERVERLESS or os.getenv("BATCHED_EMAIL_LOOKUP", "0") == "1"
+EMAIL_BATCH_SIZE = int(os.getenv("EMAIL_BATCH_SIZE", "200"))
+EMAIL_BATCH_MAX = 500
+LEADS_PAGE_MAX = int(os.getenv("LEADS_PAGE_MAX", "200" if SERVERLESS else "1000"))   # a stored lead is about 12 KB, so 200 is about 2.5 MB
 _REQUIRED_UPLOAD_COLUMNS = {
     'email': ['email', 'email id', 'lead email', 'contact email'],
     'role': ['role', 'current role', 'designation', 'job title', 'title', 'current designation', 'profile'],
@@ -277,6 +288,24 @@ _EMAIL_JOBS: dict = {}
 _EMAIL_JOBS_LOCK = threading.Lock()
 
 
+def _email_lookup_warnings(stats: dict, invalid_count: int, not_found: list) -> list:
+    warnings = []
+    if stats.get("no_email"):
+        warnings.append({"code": "rows_without_email", "count": stats["no_email"],
+                         "message": f"{_count(stats['no_email'], 'row')} without an email {'was' if stats['no_email'] == 1 else 'were'} skipped."})
+    if stats.get("duplicates"):
+        warnings.append({"code": "duplicate_emails", "count": stats["duplicates"],
+                         "message": f"{_count(stats['duplicates'], 'duplicate email')} {'was' if stats['duplicates'] == 1 else 'were'} merged."})
+    if invalid_count:
+        warnings.append({"code": "invalid_emails", "count": invalid_count,
+                         "message": f"{_count(invalid_count, 'value')} in the email column {'is' if invalid_count == 1 else 'are'} not a valid email address and {'was' if invalid_count == 1 else 'were'} skipped."})
+    if not_found:
+        sample = ", ".join(not_found[:5]) + (" and more" if len(not_found) > 5 else "")
+        warnings.append({"code": "emails_not_found", "count": len(not_found),
+                         "message": f"{_count(len(not_found), 'email')} {'was' if len(not_found) == 1 else 'were'} not found in Metabase, so there is no recommendation for {'it' if len(not_found) == 1 else 'them'}: {sample}."})
+    return warnings
+
+
 def _run_email_lookup_job(job_id: str, emails: list, filename: str, stats: dict):
     """Looks every email up in Metabase, evaluates the leads found, and stores the result in the job."""
     global CACHED_LEADS
@@ -311,20 +340,7 @@ def _run_email_lookup_job(job_id: str, emails: list, filename: str, stats: dict)
         display, total = _evaluate_upload_in_chunks(found, f"CSV (Metabase lookup): {filename}")
         CACHED_LEADS = display
 
-        warnings = []
-        if stats.get("no_email"):
-            warnings.append({"code": "rows_without_email", "count": stats["no_email"],
-                             "message": f"{_count(stats['no_email'], 'row')} without an email {'was' if stats['no_email'] == 1 else 'were'} skipped."})
-        if stats.get("duplicates"):
-            warnings.append({"code": "duplicate_emails", "count": stats["duplicates"],
-                             "message": f"{_count(stats['duplicates'], 'duplicate email')} {'was' if stats['duplicates'] == 1 else 'were'} merged."})
-        if invalid:
-            warnings.append({"code": "invalid_emails", "count": len(invalid),
-                             "message": f"{_count(len(invalid), 'value')} in the email column {'is' if len(invalid) == 1 else 'are'} not a valid email address and {'was' if len(invalid) == 1 else 'were'} skipped."})
-        if not_found:
-            sample = ", ".join(not_found[:5]) + (" and more" if len(not_found) > 5 else "")
-            warnings.append({"code": "emails_not_found", "count": len(not_found),
-                             "message": f"{_count(len(not_found), 'email')} {'was' if len(not_found) == 1 else 'were'} not found in Metabase, so there is no recommendation for {'it' if len(not_found) == 1 else 'them'}: {sample}."})
+        warnings = _email_lookup_warnings(stats, len(invalid), not_found)
         result = {
             "status": "success", "mode": "email_lookup", "filename": filename, "total": total, "displayed": len(display),
             "leads": display, "warnings": warnings, "limits": {"max_rows": MAX_UPLOAD_ROWS, "max_mb": MAX_UPLOAD_MB},
@@ -349,6 +365,83 @@ def _start_email_lookup_job(emails: list, filename: str, stats: dict) -> dict:
         _EMAIL_JOBS[job_id] = {"status": "processing", "done": 0, "total": sum(1 for e in emails if is_safe_email(e)), "message": "Starting", "started": _time.time()}
     threading.Thread(target=_run_email_lookup_job, args=(job_id, emails, filename, stats), daemon=True).start()
     return {"status": "processing", "mode": "email_lookup", "job_id": job_id, "total": sum(1 for e in emails if is_safe_email(e))}
+
+
+def _prepare_email_batches(emails: list, filename: str, stats: dict) -> dict:
+    """Serverless flow: hand the page the clean email list; the page sends it back in small batches."""
+    if not is_metabase_configured():
+        raise HTTPException(status_code=400, detail="A file with only emails needs Metabase to look the leads up, but Metabase is not configured.")
+    valid = [e for e in emails if is_safe_email(e)]
+    invalid = [e for e in emails if not is_safe_email(e)]
+    return {"status": "batches", "mode": "email_lookup_batches", "filename": filename, "total": len(valid),
+            "batch_size": EMAIL_BATCH_SIZE, "emails": valid, "invalid_count": len(invalid), "stats": stats}
+
+
+def _email_source(filename: str) -> str:
+    return f"CSV (Metabase lookup): {str(filename or 'upload')[:200]}"
+
+
+@app.post("/api/lookup-batch")
+async def lookup_batch(payload: dict = Body(...)):
+    """One batch of an email-only upload: look the emails up in Metabase, evaluate them and store them. Returns counts only."""
+    if not is_metabase_configured():
+        raise HTTPException(status_code=400, detail="Metabase is not configured.")
+    raw = payload.get("emails") or []
+    if not isinstance(raw, list) or len(raw) > EMAIL_BATCH_MAX:
+        raise HTTPException(status_code=400, detail=f"Send at most {EMAIL_BATCH_MAX} emails per batch.")
+    valid = [e for e in (str(x).strip().lower() for x in raw) if is_safe_email(e)]
+    first = bool(payload.get("first"))
+    source = _email_source(payload.get("filename"))
+    try:
+        offset = max(0, int(payload.get("offset") or 0))
+    except (TypeError, ValueError):
+        offset = 0
+
+    def work():
+        found_set, saved = set(), 0
+        part = fetch_leads_by_emails(valid, chunk_size=max(1, len(valid))) if valid else pd.DataFrame()
+        if len(part):
+            order = {e: n for n, e in enumerate(valid)}
+            part["_order"] = part["email"].astype(str).str.strip().str.lower().map(order)
+            part = part.sort_values("_order").drop(columns=["_order"]).reset_index(drop=True)
+            found_set = set(part["email"].astype(str).str.strip().str.lower())
+            evaluated, _ = process_leads_dataframe(part, include_export_df=False, index_offset=offset)
+            for r in evaluated:
+                r["source"] = source
+            saved = bulk_save_evaluated_leads(evaluated, source=source, replace_existing=first)
+        elif first:
+            bulk_save_evaluated_leads([], source=source, replace_existing=True)    # the first batch clears the previous upload
+        return found_set, saved
+
+    try:
+        found_set, saved = await run_in_threadpool(work)
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        raise HTTPException(status_code=502, detail=f"Metabase lookup failed: {str(e)[:300]}")
+    return {"status": "success", "requested": len(raw), "valid": len(valid), "found": len(found_set),
+            "not_found": [e for e in valid if e not in found_set]}
+
+
+@app.post("/api/lookup-batch/finish")
+async def lookup_batch_finish(payload: dict = Body(...)):
+    """After the last batch: totals, warnings and the first page of results, in the same shape as the background-job result."""
+    source = _email_source(payload.get("filename"))
+    stats = payload.get("stats") if isinstance(payload.get("stats"), dict) else {}
+    not_found = [str(e) for e in (payload.get("not_found") or [])][:20000]
+    total = get_total_leads_count(source)
+    if total == 0:
+        return {"status": "error", "detail": "None of the emails were found in Metabase, so there is nothing to recommend."}
+    page = get_recent_leads(limit=LEADS_PAGE_MAX, offset=0, source=source)
+    return {"status": "success", "mode": "email_lookup", "filename": payload.get("filename"), "source": source,
+            "total": total, "displayed": len(page), "leads": page,
+            "warnings": _email_lookup_warnings(stats, int(payload.get("invalid_count") or 0), not_found),
+            "limits": {"max_rows": MAX_UPLOAD_ROWS, "max_mb": MAX_UPLOAD_MB}}
+
+
+@app.get("/api/storage/status")
+def storage_status():
+    return get_storage_info()
 
 
 @app.get("/api/upload-job/{job_id}")
@@ -416,6 +509,8 @@ async def upload_csv(file: UploadFile = File(...)):
             raise HTTPException(status_code=400, detail="No rows with an email were found. Leads are identified by their real email.")
         if find_col(df, _REQUIRED_UPLOAD_COLUMNS['role']) is None:
             # No role column: the file only identifies leads, so fetch each lead's details from Metabase and recommend for those.
+            if BATCHED_LOOKUP:
+                return _prepare_email_batches(df[email_col].tolist(), file.filename or 'upload', stats)
             return _start_email_lookup_job(df[email_col].tolist(), file.filename or 'upload', stats)
         upload_warnings = _upload_warnings(df, stats)
         del contents
@@ -450,14 +545,14 @@ async def upload_csv(file: UploadFile = File(...)):
 
 
 @app.get("/api/leads/more")
-async def get_more_leads(offset: int = 0, limit: int = 1000):
+async def get_more_leads(offset: int = 0, limit: int = 1000, source: str = ""):
     """
     Progressive chunked loader: Fetches the next batch of evaluated leads.
     Serves from memory cache if populated, else falls back to SQLite.
     """
     global CACHED_LEADS
-    limit = max(1, min(limit, 1000))   # small pages keep memory flat on a 512 MB instance
-    if CACHED_LEADS and len(CACHED_LEADS) > offset:
+    limit = max(1, min(limit, LEADS_PAGE_MAX))   # small pages keep memory flat on a 512 MB instance (and under Vercel's response cap)
+    if CACHED_LEADS and not SERVERLESS and not source and len(CACHED_LEADS) > offset:
         leads_slice = CACHED_LEADS[offset:offset + limit]
         return {
             "status": "success",
@@ -468,8 +563,8 @@ async def get_more_leads(offset: int = 0, limit: int = 1000):
             "leads": leads_slice
         }
 
-    total = get_total_leads_count()
-    leads = get_recent_leads(limit=limit, offset=offset)
+    total = get_total_leads_count(source or None)
+    leads = get_recent_leads(limit=limit, offset=offset, source=source or None)
     return {
         "status": "success",
         "offset": offset,
@@ -884,7 +979,7 @@ def _lead_to_row(data: dict, src: str = '', dt: str = '') -> dict:
     }
 
 @app.get("/api/export")
-async def export_crm_data(format: str = "csv"):
+async def export_crm_data(format: str = "csv", source: str = ""):
     """
     Exports evaluated leads as a streaming CSV or Excel file.
     Reads from in-memory cache first (immediate after upload),
@@ -892,28 +987,29 @@ async def export_crm_data(format: str = "csv"):
     """
     global CACHED_LEADS
     format_clean = format.lower().strip()
+    use_memory = bool(CACHED_LEADS) and not SERVERLESS and not source   # on Vercel, or for one upload, read the database
 
     # --- EXCEL: load from memory or SQLite (small-medium datasets) ---
     if format_clean in ('xlsx', 'excel'):
         records = []
-        if CACHED_LEADS:
+        if use_memory:
             for data in CACHED_LEADS:
                 try:
                     records.append(_lead_to_row(data))
                 except Exception:
                     continue
         else:
-            conn = get_connection()
-            try:
-                cursor = conn.cursor()
-                cursor.execute("SELECT evaluated_json, source, created_at FROM leads ORDER BY created_at DESC;")
-                for row in cursor.fetchall():
+            offset = 0
+            while True:
+                chunk = fetch_export_rows(500, offset, source or None)
+                if not chunk:
+                    break
+                for row in chunk:
                     try:
                         records.append(_lead_to_row(json.loads(row['evaluated_json']), row['source'], row['created_at']))
                     except Exception:
                         continue
-            finally:
-                conn.close()
+                offset += 500
         if not records:
             raise HTTPException(status_code=404, detail="No evaluated leads found. Please upload a CSV first.")
         df_export = pd.DataFrame(records, columns=CSV_EXPORT_HEADERS)
@@ -929,7 +1025,7 @@ async def export_crm_data(format: str = "csv"):
         writer.writeheader()
         yield buf.getvalue()
 
-        if CACHED_LEADS:
+        if use_memory:
             for data in CACHED_LEADS:
                 try:
                     row_dict = _lead_to_row(data)
@@ -940,32 +1036,23 @@ async def export_crm_data(format: str = "csv"):
                 except Exception:
                     continue
         else:
-            # Chunked SQLite read - 500 rows at a time
-            conn = get_connection()
-            try:
-                cursor = conn.cursor()
-                offset = 0
-                chunk_size = 500
-                while True:
-                    cursor.execute(
-                        "SELECT evaluated_json, source, created_at FROM leads ORDER BY created_at DESC LIMIT ? OFFSET ?;",
-                        (chunk_size, offset)
-                    )
-                    chunk = cursor.fetchall()
-                    if not chunk:
-                        break
-                    for db_row in chunk:
-                        try:
-                            row_dict = _lead_to_row(json.loads(db_row['evaluated_json']), db_row['source'], db_row['created_at'])
-                            buf = io.StringIO()
-                            writer = csv_module.DictWriter(buf, fieldnames=CSV_EXPORT_HEADERS, extrasaction='ignore', lineterminator='\n')
-                            writer.writerow(row_dict)
-                            yield buf.getvalue()
-                        except Exception:
-                            continue
-                    offset += chunk_size
-            finally:
-                conn.close()
+            # Chunked database read - 500 rows at a time
+            offset = 0
+            chunk_size = 500
+            while True:
+                chunk = fetch_export_rows(chunk_size, offset, source or None)
+                if not chunk:
+                    break
+                for db_row in chunk:
+                    try:
+                        row_dict = _lead_to_row(json.loads(db_row['evaluated_json']), db_row['source'], db_row['created_at'])
+                        buf = io.StringIO()
+                        writer = csv_module.DictWriter(buf, fieldnames=CSV_EXPORT_HEADERS, extrasaction='ignore', lineterminator='\n')
+                        writer.writerow(row_dict)
+                        yield buf.getvalue()
+                    except Exception:
+                        continue
+                offset += chunk_size
 
     from datetime import date
     filename = f"scaler_evaluated_leads_{date.today().isoformat()}.csv"
