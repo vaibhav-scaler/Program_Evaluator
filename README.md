@@ -145,7 +145,7 @@ and can also be called daily: set `CRON_SECRET` and call `/api/maintenance/purge
 
 On Vercel (or anywhere `BATCHED_EMAIL_LOOKUP=1` is set) every file upload is saved under its own random label, so two people
 uploading at the same time never overwrite each other. The browser remembers the label of its last upload, so a refresh brings
-back its own results, and a new upload replaces only that browser's previous one. A page or download request without a valid
+back its own results, and a new upload replaces only that browser's previous one. The previous upload is deleted only after the new one has finished successfully; a failed upload is removed (`/api/upload-abort`) and the old results stay. A page or download request without a valid
 label returns nothing. There are no user accounts: the label works like a private link, so anyone who holds it can see that upload.
 
 The same lead can sit in several uploads at once; each upload keeps its own copy. To keep the database small, the file uploads
@@ -157,8 +157,12 @@ behaviour is unchanged.
 
 A serverless host rejects any request over about 4.5 MB, and a wide Metabase export is much bigger than that. When the server
 supports it (`/api/storage/status` shows `"chunked_upload": true`, which is the case on Vercel or with `BATCHED_EMAIL_LOOKUP=1`),
-the page splits a large CSV into parts of at most 5 MB of text and 1,500 rows, on row boundaries and never inside a quoted cell. It
+the page splits a large CSV into parts of at most 5 MB of text and 1,000 rows, on row boundaries and never inside a quoted cell. It
 compresses each part and sends them one after another. The server saves each part under the same upload label and adds up the
-data-quality notes. The 10,000-row limit still applies to the whole file (an upload over it is refused and removed), and the
+data-quality notes. The 10,000-row limit (`max_rows` in the status) is checked on the page before anything is sent, so a larger file is refused at once with its row count, and the
 page accepts files up to 150 MB in this mode. Excel files are not split, so an Excel file over about 4 MB should be saved as CSV.
 A server that cannot take parts still accepts one request, and the page compresses a CSV over 3 MB first.
+
+## Vercel region
+
+`vercel.json` sets `"regions": ["sin1"]` (Singapore) to sit next to the Neon database. If Metabase restricts access by IP address, check that Vercel's Singapore addresses are allowed.

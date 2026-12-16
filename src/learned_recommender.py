@@ -25,6 +25,7 @@ P_TO_CODE = {v: k for k, v in CODE_TO_P.items()}
 _PATH = os.path.join(os.path.dirname(__file__), "models", "learned_recommender.json")
 _MODEL: Optional[Dict[str, Any]] = None
 REFUND_TIE_MARGIN = 0.03      # refund rates closer than 3 points are treated as equal
+REFUND_POOL_SHARE = 0.8       # only programs at least this fraction as likely as the best compete on refund rate; the rest keep the order of likelihood
 STATED_PROMOTE_MIN = 1.1      # off: the first two programs go purely by the data. The lead's own enquiry is shown in 'Also consider' instead (evaluator._add_also_consider).
                               # On honest data this keeps top-two coverage at 81.0% (78.9% when the enquiry was pushed into the second slot) and still shows the enquiry to 98.8% of leads.
 _NA = {"", "none", "nan", "not applicable", "not applicable account", "na", "n/a", "self employed", "freelancer"}
@@ -193,7 +194,7 @@ def rank(lead: Dict[str, Any], allowed: List[str], stated: Optional[str] = None,
     """
     allowed: program codes the rules allow for this lead (for example P1_ACADEMY).
     1. Take the k most likely programs among them (k = 3).
-    2. Keep those at least half as likely as the best one, so only programs sales can realistically sell compete.
+    2. Keep those at least 80% as likely as the best one, so a clearly less likely program is not put first just for its lower refund rate.
     3. Put the one with the lowest refund rate first. The rest follow by likelihood.
     4. A stated interest that is not in the first two, and is at least 15% as likely as the best, is brought in as the fallback.
     Tested on later cohorts this keeps 83% of sold programs inside primary or fallback while shifting the primary to lower-refund programs.
@@ -208,7 +209,7 @@ def rank(lead: Dict[str, Any], allowed: List[str], stated: Optional[str] = None,
         return None
     cands.sort(key=lambda pc: -pred[pc[0]]["enrol"])
     best = pred[cands[0][0]]["enrol"]
-    pool = [pc for pc in cands[:k] if pred[pc[0]]["enrol"] >= 0.5 * best]
+    pool = [pc for pc in cands[:k] if pred[pc[0]]["enrol"] >= REFUND_POOL_SHARE * best]
     # Lower refund rate goes first, but only when it is lower by more than REFUND_TIE_MARGIN. Programs within a few points of each other
     # are a tie (the rates are estimates from a few hundred learners), and a tie keeps the order of likelihood to be bought.
     ordered = []

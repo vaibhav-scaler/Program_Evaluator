@@ -1286,6 +1286,7 @@ def _evaluate_core(lead_dict, matrix_data=None, force_inbound=None):
         raw_role = clean_str(raw_role_explicit, 'Prospective Learner' if is_detected_student else 'General Tech Professional')
 
     company_join_yr = None
+    future_start_yr = None      # a start year after this year: the person has not started yet, so it counts as 0 years
     exp_is_explicit = False
     raw_exp_str = str(raw_exp_explicit).strip() if raw_exp_explicit is not None else ""
     if raw_exp_str.lower() in ['none', 'nan', 'null', '', '-']:
@@ -1310,6 +1311,8 @@ def _evaluate_core(lead_dict, matrix_data=None, force_inbound=None):
                     company_join_yr = int(re.search(r'\b(19\d\d|20\d\d)\b', str(prev_year)).group(1))
                     org_display = raw_org_clean if raw_org_clean and not is_empty_or_placeholder_org else "organization"
                     _now_yr = datetime.date.today().year
+                    if company_join_yr > _now_yr:
+                        future_start_yr = company_join_yr
                     _tenure = max(1, _now_yr - company_join_yr) if 1990 <= company_join_yr <= _now_yr else None
                     if _tenure:
                         raw_exp = f"About {_tenure} yrs (With {org_display} since {company_join_yr})"
@@ -1335,7 +1338,12 @@ def _evaluate_core(lead_dict, matrix_data=None, force_inbound=None):
                 raw_exp = f"{inferred_yoe} yrs (Batch {grad_year_val})"
             elif prev_year and re.search(r'\b(19\d\d|20\d\d)\b', str(prev_year)):
                 company_join_yr = int(re.search(r'\b(19\d\d|20\d\d)\b', str(prev_year)).group(1))
-                raw_exp = f"1-2 yrs baseline (Joined {company_join_yr})"
+                if company_join_yr > datetime.date.today().year:
+                    future_start_yr = company_join_yr
+                    company_join_yr = None
+                    raw_exp = f"0 yrs in role (Joining {future_start_yr})"
+                else:
+                    raw_exp = f"1-2 yrs baseline (Joined {company_join_yr})"
             else:
                 raw_exp = "Not Specified (Inferred 1-2 yrs)"
 
@@ -1397,6 +1405,8 @@ def _evaluate_core(lead_dict, matrix_data=None, force_inbound=None):
     elif not exp_is_explicit:
         if has_past_graduation and grad_year_val:
             exp_bracket = normalize_experience(str(max(1, 2026 - grad_year_val)))
+        elif future_start_yr:
+            exp_bracket = 'EXP_0_1'          # has not started yet: 0 years, not the 1 year floor used for a past start
         elif company_join_yr:
             exp_bracket = normalize_experience(str(max(1, datetime.date.today().year - company_join_yr)))   # at least the years since joining the last organisation
         elif any(k in raw_role.lower() for k in ['leadership', 'director', 'vp', 'head of', 'architect', 'principal']):
@@ -1407,7 +1417,7 @@ def _evaluate_core(lead_dict, matrix_data=None, force_inbound=None):
         exp_bracket = normalize_experience(raw_exp)
     # Only a graduation year is known: correct the years-since-graduation estimate with what enrolled learners really reported
     _grad_m = re.search(r'\((?:Batch|since|With[^)]*?since)\s*(\d{4})\)', str(raw_exp))
-    if _grad_m and not is_detected_student:
+    if _grad_m and not is_detected_student and not future_start_yr:
         from .experience_model import predict_band
         _band = predict_band(datetime.date.today().year - int(_grad_m.group(1)), is_empty_or_placeholder_org, raw_comp_explicit, inbound_prog_raw, not role_provided)
         if _band:
@@ -1484,6 +1494,7 @@ def _evaluate_core(lead_dict, matrix_data=None, force_inbound=None):
             'risk_tag': 'Ineligible',
             'confidence_tier': 'Low',
             'confidence_score': 0,
+            'confidence_label': 'No recommendation: prerequisite not met',
             'confidence_rationale': 'Ineligible: Mandatory Bachelor degree completion required for all Scaler courses.',
             'confidence_breakdown': {
                 'cohort_pts': 0, 'cohort_max': 35, 'cohort_desc': 'Ineligible',
@@ -1506,6 +1517,7 @@ def _evaluate_core(lead_dict, matrix_data=None, force_inbound=None):
             'risk_tag': 'Prerequisite Needed',
             'confidence_tier': 'Low',
             'confidence_score': 0,
+            'confidence_label': 'No recommendation: prerequisite not met',
             'confidence_rationale': 'Academic counseling pathway.',
             'confidence_breakdown': {
                 'cohort_pts': 0, 'cohort_max': 35, 'cohort_desc': 'Ineligible',
@@ -1525,7 +1537,8 @@ def _evaluate_core(lead_dict, matrix_data=None, force_inbound=None):
                 'role_domain': role_domain,
                 'company_type': company_type, 'previous_org': prev_org, 'previous_org_year': prev_year,
                 'experience': raw_exp, 'enquired_program': inbound_prog_raw,
-                'education': raw_edu, 'education_level': edu_level,
+                'education': (raw_edu if ((edu_given and str(raw_edu).strip().lower() != 'graduated / degree') or not is_undergrad_incomplete) else (f"College student, degree in progress (batch {expected_grad_year})" if expected_grad_year else "College student, degree in progress")),
+                'education_level': edu_level,
                 'sat_score': raw_sat_score, 'sat_status': raw_sat_status,
                 'set_score': raw_sat_score, 'set_status': raw_sat_status,
                 'normalized_persona': persona_name, 'persona_key': persona, 'normalized_experience': exp_bracket
@@ -2677,6 +2690,7 @@ def _evaluate_core(lead_dict, matrix_data=None, force_inbound=None):
             'previous_org': prev_org,
             'previous_org_year': prev_year,
             'experience': raw_exp,
+            **({'start_year_in_future': future_start_yr} if future_start_yr else {}),   # only present when the start year is in the future
             'enquired_program': inbound_prog_raw,
             'education': raw_edu,
             'education_level': edu_level,

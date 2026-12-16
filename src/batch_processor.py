@@ -234,11 +234,17 @@ def process_leads_dataframe(df, include_export_df=False, index_offset=0):
             elif grad_year is not None:
                 if grad_year >= 2025:
                     if cand_org not in ['Independent / Transitioning', 'College / University', 'Student'] and not any(k in cand_org.lower() for k in ['student', 'learner', 'college', 'university', 'campus']):
-                        exp_years = 1.0
-                        exp_display = f"Junior / Associate ({_year_label(cand_org, grad_year)})"
+                        if grad_year > CURRENT_YEAR:
+                            # a start year in the future: the person has not started yet, so 0 years (not the 1 year used for a recent start)
+                            exp_years = 0.0
+                            exp_display = "0 yrs"
+                            data_quality_flags.append("start_year_in_future")
+                        else:
+                            exp_years = 1.0
+                            exp_display = f"Junior / Associate ({_year_label(cand_org, grad_year)})"
                     else:
                         exp_years = 0.0
-                        exp_display = f"Fresher ({_year_label(cand_org, grad_year)})"
+                        exp_display = f"Fresher (graduating {grad_year})" if grad_year > CURRENT_YEAR else f"Fresher ({_year_label(cand_org, grad_year)})"
                         if not raw_role or raw_role.lower() in ['learner', 'other']:
                             raw_role = "College Student"
                 else:

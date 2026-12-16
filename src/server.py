@@ -431,7 +431,6 @@ async def lookup_batch(payload: dict = Body(...)):
             raise HTTPException(status_code=400, detail="This page is out of date. Please refresh it and upload the file again.")
     else:
         source = _email_source(payload.get("filename"))
-    replaces = _valid_upload_source(payload.get("replaces")) if ISOLATED_UPLOADS else ""
     try:
         offset = max(0, int(payload.get("offset") or 0))
     except (TypeError, ValueError):
@@ -441,8 +440,6 @@ async def lookup_batch(payload: dict = Body(...)):
         found_set, saved = set(), 0
         if ISOLATED_UPLOADS and first:
             delete_source(source)                       # a retried first batch starts clean
-            if replaces and replaces != source:
-                delete_source(replaces)                 # this person's previous upload; nobody else's
         part = fetch_leads_by_emails(valid, chunk_size=max(1, len(valid))) if valid else pd.DataFrame()
         if len(part):
             order = {e: n for n, e in enumerate(valid)}
@@ -482,6 +479,9 @@ async def lookup_batch_finish(payload: dict = Body(...)):
     if total == 0:
         return {"status": "error", "detail": "None of the emails were found in Metabase, so there is nothing to recommend."}
     if ISOLATED_UPLOADS:
+        old = _valid_upload_source(payload.get("replaces"))
+        if old and old != source:
+            delete_source(old)                          # this person's previous upload, removed only after this one succeeded
         enforce_bulk_cap(keep_source=source)
     page = get_recent_leads(limit=LEADS_PAGE_MAX, offset=0, source=source)
     return {"status": "success", "mode": "email_lookup", "filename": payload.get("filename"), "source": source,
@@ -492,7 +492,16 @@ async def lookup_batch_finish(payload: dict = Body(...)):
 
 @app.get("/api/storage/status")
 def storage_status():
-    return {**get_storage_info(), "chunked_upload": ISOLATED_UPLOADS}
+    return {**get_storage_info(), "chunked_upload": ISOLATED_UPLOADS, "max_rows": MAX_UPLOAD_ROWS}
+
+
+@app.post("/api/upload-abort")
+async def upload_abort(payload: dict = Body(...)):
+    """The page calls this when an upload stops half way, so the rows saved so far are removed. Needs the upload's own label."""
+    source = _valid_upload_source(payload.get("source"))
+    if not ISOLATED_UPLOADS or not source:
+        return {"status": "ignored", "removed": 0}
+    return {"status": "success", "removed": await run_in_threadpool(delete_source, source)}
 
 
 @app.api_route("/api/maintenance/purge", methods=["GET", "POST"])
@@ -538,6 +547,25 @@ def _gunzip_limited(data: bytes, limit: int) -> bytes:
     return out
 
 
+def _explain_csv_error(e, rows_before=0, part=-1, parts=0):
+    """Plain-words reason a CSV could not be read, with the row number when the parser gives one."""
+    msg = str(e)
+    where = ""
+    m = _re.search(r"Expected (\d+) fields in line (\d+), saw (\d+)", msg)
+    if m:
+        exp_n, line_n, saw_n = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        row = rows_before + max(1, line_n - 1)             # line 1 is the header
+        where = f" (part {part + 1} of {parts})" if parts > 1 else ""
+        return (f"Row {row:,} of the file{where} has {saw_n} columns but the header has {exp_n}. "
+                f"A text cell probably contains a comma or a line break that is not inside quotes. Fix that row, or re-export the file as CSV from Excel, and upload it again.")
+    if "EOF inside string" in msg or "unexpected end of data" in msg.lower():
+        return ("A text cell opens a double quote that is never closed, so the rest of the file is read as one cell. "
+                "Look for a stray \" character, fix it, and upload again.")
+    if type(e).__name__ == "EmptyDataError" or "No columns to parse" in msg:
+        return "The file is empty or has no header row. The first line must be the column names, including email."
+    return f"The file could not be read as CSV ({msg[:160]})."
+
+
 @app.post("/api/upload-csv")
 async def upload_csv(file: UploadFile = File(...), replaces: str = Form(""), part: int = Form(-1), parts: int = Form(0),
                      upload: str = Form(""), carry: str = Form("")):
@@ -563,12 +591,19 @@ async def upload_csv(file: UploadFile = File(...), replaces: str = Form(""), par
             except Exception as e_xl:
                 print(f"Excel read error: {e_xl}")
 
+        csv_err = None
         if df is None:
-            for enc in ['utf-8', 'utf-8-sig', 'latin-1', 'cp1252']:
+            encodings = ['utf-8', 'utf-8-sig', 'latin-1', 'cp1252']
+            if contents[:2] in (b"\xff\xfe", b"\xfe\xff"):         # Excel's "Unicode Text" export
+                encodings = ['utf-16'] + encodings
+            for enc in encodings:
                 try:
                     df = pd.read_csv(io.BytesIO(contents), encoding=enc, low_memory=False)
                     break
-                except (UnicodeDecodeError, Exception):
+                except UnicodeDecodeError:
+                    continue
+                except Exception as e_csv:
+                    csv_err = csv_err or e_csv                 # a real parse error, not just the wrong encoding
                     continue
 
         if df is None:
@@ -578,6 +613,10 @@ async def upload_csv(file: UploadFile = File(...), replaces: str = Form(""), par
                 try:
                     df = pd.read_excel(io.BytesIO(contents))
                 except Exception as final_e:
+                    if csv_err is not None and not fname.endswith(('.xlsx', '.xls')):
+                        try: rows_before = int((json.loads(carry or "{}") or {}).get("_rows", 0)) if part > 0 else 0
+                        except Exception: rows_before = 0
+                        raise ValueError(_explain_csv_error(csv_err, rows_before, part, parts))
                     raise ValueError(f"Could not parse file as CSV or Excel: {final_e}")
         
         df = _validate_upload_structure(df)
@@ -612,11 +651,9 @@ async def upload_csv(file: UploadFile = File(...), replaces: str = Form(""), par
                 raise HTTPException(status_code=400, detail="This page is out of date. Please refresh it and upload the file again.")
         else:
             source_label = _new_upload_source("CSV", display_name) if ISOLATED_UPLOADS else f"CSV: {display_name}"
-        old_source = _valid_upload_source(replaces) if (ISOLATED_UPLOADS and part <= 0) else ""
+        old_source = _valid_upload_source(replaces) if (ISOLATED_UPLOADS and (not in_parts or part == parts - 1)) else ""
         # Evaluate + store in chunks so peak memory stays small (a full 10,000-lead result set is ~400 MB in Python
         # objects, which would not fit a 512 MB instance). Runs in a worker thread so other users are not blocked.
-        if old_source and old_source != source_label:
-            await run_in_threadpool(delete_source, old_source)      # this person's previous upload; nobody else's
         display_leads, total_count = await run_in_threadpool(
             _evaluate_upload_in_chunks, df, source_label, not ISOLATED_UPLOADS,
             LEADS_PAGE_MAX if ISOLATED_UPLOADS else None)
@@ -628,6 +665,8 @@ async def upload_csv(file: UploadFile = File(...), replaces: str = Form(""), par
         if in_parts and part < parts - 1:
             # a middle part of a larger file: report what was saved and the counts for the data-quality notes
             return {"status": "part", "source": source_label, "part": part, "saved": total_count, "counts": part_counts}
+        if old_source and old_source != source_label:
+            await run_in_threadpool(delete_source, old_source)      # this person's previous upload, removed only after this one succeeded
         if ISOLATED_UPLOADS:
             await run_in_threadpool(enforce_bulk_cap, source_label)
         if in_parts:

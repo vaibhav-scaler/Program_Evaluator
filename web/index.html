@@ -1570,7 +1570,7 @@ table { width: 100%; border-collapse: collapse; }
           try {
             const r = await fetch('/api/lookup-batch', {
               method: 'POST', headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ emails: batch, filename: start.filename, source: start.source || '', replaces: i === 0 ? readStoredUpload() : '', first: i === 0, offset: i })
+              body: JSON.stringify({ emails: batch, filename: start.filename, source: start.source || '', first: i === 0, offset: i })
             });
             const j = await r.json().catch(() => ({}));
             if (!r.ok) {
@@ -1588,7 +1588,8 @@ table { width: 100%; border-collapse: collapse; }
         }
         if (!ok) {
           setEvalProgress(0, 'Lookup error');
-          notify(`Lookup stopped after ${done.toLocaleString()} of ${total.toLocaleString()} emails: ${lastErr}`);
+          try { await fetch('/api/upload-abort', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ source: start.source || '' }) }); } catch (e) {}
+          notify(`Lookup stopped after ${done.toLocaleString()} of ${total.toLocaleString()} emails: ${lastErr}. Your previous results were kept.`);
           return null;
         }
         done += batch.length;
@@ -1598,7 +1599,7 @@ table { width: 100%; border-collapse: collapse; }
       try {
         const r = await fetch('/api/lookup-batch/finish', {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ filename: start.filename, source: start.source || '', stats: start.stats || {}, invalid_count: start.invalid_count || 0, not_found: notFound })
+          body: JSON.stringify({ filename: start.filename, source: start.source || '', replaces: readStoredUpload(), stats: start.stats || {}, invalid_count: start.invalid_count || 0, not_found: notFound })
         });
         const j = await r.json().catch(() => ({}));
         if (!r.ok || j.status === 'error') {
@@ -1650,7 +1651,7 @@ table { width: 100%; border-collapse: collapse; }
     // browser shrinks a CSV roughly 8 to 10 times; the server unpacks it. Excel files are already compressed, so they go as they are.
     const SERVER_REQUEST_LIMIT = 4.2 * 1024 * 1024;
     const PART_RAW_BYTES = 5 * 1024 * 1024;          // each part is about this much text before compression
-    const PART_MAX_ROWS = 1500;                      // and at most this many rows, so one request stays well inside the time limit
+    const PART_MAX_ROWS = 1000;                      // and at most this many rows, so one request stays well inside the time limit
 
     // Splits CSV text into parts on row boundaries, never inside a quoted field (a quoted cell can contain line breaks).
     function splitCsvText(text, maxChars, maxRows = Infinity) {
@@ -1664,18 +1665,21 @@ table { width: 100%; border-collapse: collapse; }
       if (headerEnd < 0) return null;
       const header = text.slice(0, headerEnd + 1).replace(/^\uFEFF/, '');
       const parts = [];
-      let start = headerEnd + 1, rows = 0;
+      let start = headerEnd + 1, rows = 0, rowStart = start, totalRows = 0;
+      const nonBlank = (a, b) => /[^,\s"]/.test(text.slice(a, b));      // a row of only commas and spaces is not a lead
       inQ = false;
       for (let i = start; i < n; i++) {
         const c = text.charCodeAt(i);
         if (c === 34) inQ = !inQ;
         else if (c === 10 && !inQ) {
           rows++;
+          if (nonBlank(rowStart, i)) totalRows++;
+          rowStart = i + 1;
           if ((i + 1 - start) >= maxChars || rows >= maxRows) { parts.push(text.slice(start, i + 1)); start = i + 1; rows = 0; }
         }
       }
-      if (start < n && text.slice(start).trim()) parts.push(text.slice(start));
-      return parts.length ? { header, parts } : null;
+      if (start < n && text.slice(start).trim()) { parts.push(text.slice(start)); if (nonBlank(rowStart, n)) totalRows++; }
+      return parts.length ? { header, parts, rows: totalRows } : null;
     }
 
     async function readCsvText(file) {
@@ -1685,19 +1689,26 @@ table { width: 100%; border-collapse: collapse; }
     }
 
     // Sends a large CSV as several smaller requests. Returns the same object a one-request upload returns, or null after showing an error.
-    async function uploadInParts(file) {
+    async function uploadInParts(file, maxRows) {
       const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
       setEvalStage(1, 'active');
       setEvalProgress(5, `Reading ${file.name}`);
       const plan = splitCsvText(await readCsvText(file), PART_RAW_BYTES, PART_MAX_ROWS);
       if (!plan) { notify('Upload failed: the file has no data rows.'); return null; }
       const total = plan.parts.length;
+      if (maxRows && plan.rows > maxRows) {
+        const files = Math.ceil(plan.rows / maxRows);
+        notify(`"${file.name}" has ${plan.rows.toLocaleString()} rows, and one upload can hold at most ${maxRows.toLocaleString()}.\n\nNothing was sent. Split the file into ${files} files of ${maxRows.toLocaleString()} rows or fewer and upload them one at a time.`);
+        return null;
+      }
       let label = '', carry = {}, last = null;
+      const abort = async () => { if (label) { try { await fetch('/api/upload-abort', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ source: label }) }); } catch (e) {} } };
       for (let k = 0; k < total; k++) {
         const blob = new Blob([plan.header, plan.parts[k]], { type: 'text/csv' });
         let sendFile = blob.size > 256 * 1024 ? await gzipIfLarge(new File([blob], file.name, { type: 'text/csv' }), 0) : new File([blob], file.name, { type: 'text/csv' });
         if (sendFile.size > SERVER_REQUEST_LIMIT) {
           notify(`Upload failed: some rows of "${file.name}" are too large to send. Upload only the email column instead.`);
+          await abort();
           return null;
         }
         let ok = false, lastErr = '', body = null;
@@ -1705,7 +1716,7 @@ table { width: 100%; border-collapse: collapse; }
           try {
             const fd = new FormData();
             fd.append('file', sendFile);
-            fd.append('replaces', k === 0 ? readStoredUpload() : '');
+            fd.append('replaces', k === total - 1 ? readStoredUpload() : '');       // the previous upload is replaced only once this one is complete
             fd.append('part', String(k)); fd.append('parts', String(total));
             fd.append('upload', label); fd.append('carry', JSON.stringify(carry));
             const r = await fetch('/api/upload-csv', { method: 'POST', body: fd });
@@ -1721,7 +1732,8 @@ table { width: 100%; border-collapse: collapse; }
         }
         if (!ok) {
           setEvalProgress(0, 'Upload error');
-          notify(`Upload stopped after part ${k} of ${total}: ${lastErr}`);
+          await abort();
+          notify(`Upload stopped after part ${k} of ${total}: ${lastErr}. Your previous results were kept.`);
           return null;
         }
         label = body.source || label;
@@ -1746,9 +1758,9 @@ table { width: 100%; border-collapse: collapse; }
 
       // A large CSV goes in several parts when the server supports it (a serverless host limits each request to about 4.5 MB),
       // so the size limit is then far higher. The 10,000-row limit is the real rule and is enforced by the server.
-      let sendInParts = false;
+      let sendInParts = false, maxRows = 0;
       if (file.size > 3 * 1024 * 1024 && !/\.(xlsx|xls)$/i.test(file.name)) {
-        try { sendInParts = !!(await (await fetch('/api/storage/status')).json()).chunked_upload; } catch (e) { sendInParts = false; }
+        try { const st = await (await fetch('/api/storage/status')).json(); sendInParts = !!st.chunked_upload; maxRows = Number(st.max_rows) || 0; } catch (e) { sendInParts = false; }
       }
       const maxMb = sendInParts ? 150 : 25;
       if (file.size > maxMb * 1024 * 1024) {
@@ -1818,7 +1830,7 @@ table { width: 100%; border-collapse: collapse; }
         let data = {};
         if (sendInParts) {
           clearInterval(progressTimer);
-          data = await uploadInParts(file);
+          data = await uploadInParts(file, maxRows);
           if (!data) { resetDropzone(); return; }
         } else {
           const res = await fetch('/api/upload-csv', { method: 'POST', body: formData });
@@ -2643,14 +2655,17 @@ table { width: 100%; border-collapse: collapse; }
         el.title = (title !== undefined) ? title : String(main);
       };
 
-      const assumedEduTile = (lead.data_quality_flags || []).includes('education_assumed_graduate');
+      const gatedStudent = (prim.catalog_code === 'Academic Prerequisite Gate');
+      const assumedEduTile = !gatedStudent && (lead.data_quality_flags || []).includes('education_assumed_graduate');
       const roleMissing = (p.role_provided === false);
       const roleUnrecognised = (!roleMissing && p.role_recognized === false);
       const personaNote = p.persona_inferred_from ? ` (inferred from ${p.persona_inferred_from})` : ((p.persona_basis === 'unknown' && !(lead.person && /Student|Postgraduate/.test(dispPersona))) ? ' (assumed, role not recognised)' : '');
       setTile('modal-role', roleMissing ? 'Not provided' : (p.role || 'Not specified'), [roleMissing ? { text: 'Role missing in source', warn: true } : (roleUnrecognised ? { text: 'Role not recognised, persona set from other fields', warn: true } : ''), `Persona: ${dispPersona}` + personaNote, (p.role_domain && p.role_domain !== dispPersona) ? `Domain: ${p.role_domain}` : ''], `Role: ${p.role || ''} | Persona: ${dispPersona}`);
       const orgPlaceholder = ['current organization', 'not applicable account', 'not applicable', 'na', 'n/a', 'organization'].includes(String(p.previous_org || '').trim().toLowerCase());
       setTile('modal-org', (p.previous_org && !orgPlaceholder) ? p.previous_org : 'Not provided');
-      if (p.experience && /Not Specified|Unspecified|Inferred/.test(p.experience)) {
+      if (p.start_year_in_future) {
+        setTile('modal-exp', '0 yrs', [{ text: `Start year ${p.start_year_in_future} is in the future, so it is counted as 0 years. Please check.`, warn: true }], p.experience);
+      } else if (p.experience && /Not Specified|Unspecified|Inferred/.test(p.experience)) {
         setTile('modal-exp', 'Not specified', [{ text: 'Estimated at 1 to 2 years', warn: true }], p.experience);
       } else {
         const gradMatch = /^\s*(?:about\s+)?([\d.]+)\s*yrs?\s*\(Batch\s*(\d{4})\)/i.exec(p.experience || '');
@@ -2737,10 +2752,10 @@ table { width: 100%; border-collapse: collapse; }
 
       // Populate Target Career Outcomes & Real-World Job Roles
       const primCareer = prim.career_options || (prim.market_intelligence && prim.market_intelligence.career_options) || resolveCareerPathways(prim.program, prim.track);
-      populateCareerBox('modal-primary', primCareer);
+      populateCareerBox('modal-primary', gatedStudent ? null : primCareer);
 
       const fallCareer = fall.career_options || (fall.market_intelligence && fall.market_intelligence.career_options) || resolveCareerPathways(fall.program, fall.track);
-      populateCareerBox('modal-fallback', fallCareer);
+      populateCareerBox('modal-fallback', gatedStudent ? null : fallCareer);
 
       // Program Official Catalogue & Syllabus Links
       const mkt = prim.market_intelligence || lead.market_intelligence || {};
