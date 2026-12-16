@@ -3,7 +3,7 @@ import datetime
 import io
 import json
 import pandas as pd
-from fastapi import FastAPI, UploadFile, File, HTTPException, Body
+from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Body, Request
 from fastapi.responses import HTMLResponse, FileResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
@@ -14,7 +14,7 @@ from .market_intelligence import get_all_curricula_catalog
 from .lead_store import (
     init_db, save_evaluated_lead, bulk_save_evaluated_leads,
     find_lead_by_query, get_recent_leads, get_total_leads_count, get_connection,
-    fetch_export_rows, get_storage_info, USE_PG
+    fetch_export_rows, get_storage_info, USE_PG, purge_expired, delete_source, enforce_bulk_cap
 )
 import asyncio
 from starlette.concurrency import run_in_threadpool
@@ -193,6 +193,23 @@ BATCHED_LOOKUP = SERVERLESS or os.getenv("BATCHED_EMAIL_LOOKUP", "0") == "1"
 EMAIL_BATCH_SIZE = int(os.getenv("EMAIL_BATCH_SIZE", "200"))
 EMAIL_BATCH_MAX = 500
 LEADS_PAGE_MAX = int(os.getenv("LEADS_PAGE_MAX", "200" if SERVERLESS else "1000"))   # a stored lead is about 12 KB, so 200 is about 2.5 MB
+
+# Per-upload isolation: with batched lookups (Vercel, or BATCHED_EMAIL_LOOKUP=1) every upload gets its own random label,
+# so two people uploading at once never overwrite each other. A browser only sees the upload whose label it holds.
+ISOLATED_UPLOADS = BATCHED_LOOKUP
+import re as _re
+_SOURCE_RE = _re.compile(r"^(CSV|CSV \(Metabase lookup\)): [\w .()\-]{1,120} #[0-9a-f]{12}$")   # only characters _new_upload_source can produce
+
+
+def _new_upload_source(kind: str, filename) -> str:
+    import uuid as _uuid
+    name = _re.sub(r"[^\w .()\-]+", "_", str(filename or "upload"))[:120].strip() or "upload"
+    return f"{kind}: {name} #{_uuid.uuid4().hex[:12]}"
+
+
+def _valid_upload_source(source) -> str:
+    """Returns the label when it has exactly the format this server hands out, else an empty string."""
+    return source if isinstance(source, str) and _SOURCE_RE.match(source) else ""
 _REQUIRED_UPLOAD_COLUMNS = {
     'email': ['email', 'email id', 'lead email', 'contact email'],
     'role': ['role', 'current role', 'designation', 'job title', 'title', 'current designation', 'profile'],
@@ -257,7 +274,7 @@ UPLOAD_CHUNK_ROWS = int(os.getenv("UPLOAD_CHUNK_ROWS", "1000"))
 UPLOAD_DISPLAY_LEADS = int(os.getenv("UPLOAD_DISPLAY_LEADS", "2000"))
 
 
-def _evaluate_upload_in_chunks(df: pd.DataFrame, source_label: str):
+def _evaluate_upload_in_chunks(df: pd.DataFrame, source_label: str, replace_first: bool = True, display_cap: int = None):
     """Evaluates the dataframe chunk by chunk, saving each chunk to SQLite and keeping only the first few leads."""
     display, total = [], len(df)
     for start in range(0, total, UPLOAD_CHUNK_ROWS):
@@ -267,11 +284,12 @@ def _evaluate_upload_in_chunks(df: pd.DataFrame, source_label: str):
             r['source'] = source_label
         try:
             # the first chunk clears the previous upload; later chunks append
-            bulk_save_evaluated_leads(evaluated, source=source_label, replace_existing=(start == 0))
+            bulk_save_evaluated_leads(evaluated, source=source_label, replace_existing=(replace_first and start == 0))
         except Exception as db_err:
             print(f"Warning during SQLite persistence: {db_err}")
-        if len(display) < UPLOAD_DISPLAY_LEADS:
-            display.extend(evaluated[:UPLOAD_DISPLAY_LEADS - len(display)])
+        cap_n = UPLOAD_DISPLAY_LEADS if display_cap is None else display_cap
+        if len(display) < cap_n:
+            display.extend(evaluated[:cap_n - len(display)])
         del evaluated, part
     return display, total
 
@@ -374,6 +392,7 @@ def _prepare_email_batches(emails: list, filename: str, stats: dict) -> dict:
     valid = [e for e in emails if is_safe_email(e)]
     invalid = [e for e in emails if not is_safe_email(e)]
     return {"status": "batches", "mode": "email_lookup_batches", "filename": filename, "total": len(valid),
+            "source": _new_upload_source("CSV (Metabase lookup)", filename),
             "batch_size": EMAIL_BATCH_SIZE, "emails": valid, "invalid_count": len(invalid), "stats": stats}
 
 
@@ -391,7 +410,13 @@ async def lookup_batch(payload: dict = Body(...)):
         raise HTTPException(status_code=400, detail=f"Send at most {EMAIL_BATCH_MAX} emails per batch.")
     valid = [e for e in (str(x).strip().lower() for x in raw) if is_safe_email(e)]
     first = bool(payload.get("first"))
-    source = _email_source(payload.get("filename"))
+    if ISOLATED_UPLOADS:
+        source = _valid_upload_source(payload.get("source"))
+        if not source:
+            raise HTTPException(status_code=400, detail="This page is out of date. Please refresh it and upload the file again.")
+    else:
+        source = _email_source(payload.get("filename"))
+    replaces = _valid_upload_source(payload.get("replaces")) if ISOLATED_UPLOADS else ""
     try:
         offset = max(0, int(payload.get("offset") or 0))
     except (TypeError, ValueError):
@@ -399,6 +424,10 @@ async def lookup_batch(payload: dict = Body(...)):
 
     def work():
         found_set, saved = set(), 0
+        if ISOLATED_UPLOADS and first:
+            delete_source(source)                       # a retried first batch starts clean
+            if replaces and replaces != source:
+                delete_source(replaces)                 # this person's previous upload; nobody else's
         part = fetch_leads_by_emails(valid, chunk_size=max(1, len(valid))) if valid else pd.DataFrame()
         if len(part):
             order = {e: n for n, e in enumerate(valid)}
@@ -408,8 +437,8 @@ async def lookup_batch(payload: dict = Body(...)):
             evaluated, _ = process_leads_dataframe(part, include_export_df=False, index_offset=offset)
             for r in evaluated:
                 r["source"] = source
-            saved = bulk_save_evaluated_leads(evaluated, source=source, replace_existing=first)
-        elif first:
+            saved = bulk_save_evaluated_leads(evaluated, source=source, replace_existing=(first and not ISOLATED_UPLOADS))
+        elif first and not ISOLATED_UPLOADS:
             bulk_save_evaluated_leads([], source=source, replace_existing=True)    # the first batch clears the previous upload
         return found_set, saved
 
@@ -426,12 +455,19 @@ async def lookup_batch(payload: dict = Body(...)):
 @app.post("/api/lookup-batch/finish")
 async def lookup_batch_finish(payload: dict = Body(...)):
     """After the last batch: totals, warnings and the first page of results, in the same shape as the background-job result."""
-    source = _email_source(payload.get("filename"))
+    if ISOLATED_UPLOADS:
+        source = _valid_upload_source(payload.get("source"))
+        if not source:
+            raise HTTPException(status_code=400, detail="This page is out of date. Please refresh it and upload the file again.")
+    else:
+        source = _email_source(payload.get("filename"))
     stats = payload.get("stats") if isinstance(payload.get("stats"), dict) else {}
     not_found = [str(e) for e in (payload.get("not_found") or [])][:20000]
     total = get_total_leads_count(source)
     if total == 0:
         return {"status": "error", "detail": "None of the emails were found in Metabase, so there is nothing to recommend."}
+    if ISOLATED_UPLOADS:
+        enforce_bulk_cap(keep_source=source)
     page = get_recent_leads(limit=LEADS_PAGE_MAX, offset=0, source=source)
     return {"status": "success", "mode": "email_lookup", "filename": payload.get("filename"), "source": source,
             "total": total, "displayed": len(page), "leads": page,
@@ -442,6 +478,21 @@ async def lookup_batch_finish(payload: dict = Body(...)):
 @app.get("/api/storage/status")
 def storage_status():
     return get_storage_info()
+
+
+@app.api_route("/api/maintenance/purge", methods=["GET", "POST"])
+def maintenance_purge(request: Request):
+    """Deletes saved leads past the retention period. Meant for a daily scheduled call (a Vercel cron job sends
+    'Authorization: Bearer <CRON_SECRET>'). Switched off until the CRON_SECRET environment variable is set."""
+    import hmac
+    secret = os.getenv("CRON_SECRET", "")
+    if not secret:
+        raise HTTPException(status_code=503, detail="Scheduled clean-up is not set up (CRON_SECRET is not set).")
+    sent = request.headers.get("authorization", "")
+    if not hmac.compare_digest(sent.encode(), f"Bearer {secret}".encode()):
+        raise HTTPException(status_code=401, detail="Not authorised.")
+    result = purge_expired(force=True)
+    return {"status": "success", "retention_enabled": result is not None, "deleted": result}
 
 
 @app.get("/api/upload-job/{job_id}")
@@ -460,7 +511,7 @@ def upload_job_status(job_id: str):
 
 
 @app.post("/api/upload-csv")
-async def upload_csv(file: UploadFile = File(...)):
+async def upload_csv(file: UploadFile = File(...), replaces: str = Form("")):
     """
     Accepts user-uploaded CSV, evaluates all rows dynamically, stores in database, and returns evaluated leads.
     Includes multi-encoding fallback and memory protection.
@@ -514,21 +565,30 @@ async def upload_csv(file: UploadFile = File(...)):
             return _start_email_lookup_job(df[email_col].tolist(), file.filename or 'upload', stats)
         upload_warnings = _upload_warnings(df, stats)
         del contents
-        source_label = f"CSV: {file.filename}"
+        source_label = _new_upload_source("CSV", file.filename) if ISOLATED_UPLOADS else f"CSV: {file.filename}"
+        old_source = _valid_upload_source(replaces) if ISOLATED_UPLOADS else ""
         # Evaluate + store in chunks so peak memory stays small (a full 10,000-lead result set is ~400 MB in Python
         # objects, which would not fit a 512 MB instance). Runs in a worker thread so other users are not blocked.
-        display_leads, total_count = await run_in_threadpool(_evaluate_upload_in_chunks, df, source_label)
+        if old_source and old_source != source_label:
+            await run_in_threadpool(delete_source, old_source)      # this person's previous upload; nobody else's
+        display_leads, total_count = await run_in_threadpool(
+            _evaluate_upload_in_chunks, df, source_label, not ISOLATED_UPLOADS,
+            LEADS_PAGE_MAX if ISOLATED_UPLOADS else None)
+        if ISOLATED_UPLOADS:
+            await run_in_threadpool(enforce_bulk_cap, source_label)
         del df
         import gc
         gc.collect()
 
         # Only the first UPLOAD_DISPLAY_LEADS are kept in memory / returned; the page streams the rest from SQLite.
-        CACHED_LEADS = display_leads
+        if not ISOLATED_UPLOADS:
+            CACHED_LEADS = display_leads
         initial_leads = display_leads
 
         return {
             "status": "success",
             "filename": file.filename,
+            "source": source_label if ISOLATED_UPLOADS else "",
             "total": total_count,
             "displayed": len(initial_leads),
             "leads": initial_leads,
@@ -552,7 +612,11 @@ async def get_more_leads(offset: int = 0, limit: int = 1000, source: str = ""):
     """
     global CACHED_LEADS
     limit = max(1, min(limit, LEADS_PAGE_MAX))   # small pages keep memory flat on a 512 MB instance (and under Vercel's response cap)
-    if CACHED_LEADS and not SERVERLESS and not source and len(CACHED_LEADS) > offset:
+    if ISOLATED_UPLOADS:
+        source = _valid_upload_source(source)
+        if not source:                                   # no label, no results: a browser only sees its own upload
+            return {"status": "success", "offset": offset, "limit": limit, "total": 0, "returned": 0, "leads": []}
+    if CACHED_LEADS and not ISOLATED_UPLOADS and not source and len(CACHED_LEADS) > offset:
         leads_slice = CACHED_LEADS[offset:offset + limit]
         return {
             "status": "success",
@@ -847,12 +911,18 @@ async def trigger_csv_stream_sync():
     return res
 
 @app.get("/api/csv-stream/leads")
-async def get_csv_stream_leads():
+async def get_csv_stream_leads(source: str = ""):
     """
     Returns initial batch of evaluated leads with total count so dashboard retains
     complete state across browser refresh without proxy timeout / 502 payload size issues.
     """
     global CACHED_LEADS
+    if ISOLATED_UPLOADS:
+        source = _valid_upload_source(source)
+        if not source:
+            return {"status": "success", "total": 0, "leads": []}
+        return {"status": "success", "total": get_total_leads_count(source),
+                "leads": get_recent_leads(limit=LEADS_PAGE_MAX, offset=0, source=source)}
     # 1. If memory cache has evaluated leads, return initial batch with full total
     if CACHED_LEADS and len(CACHED_LEADS) > 0:
         return {
@@ -987,7 +1057,11 @@ async def export_crm_data(format: str = "csv", source: str = ""):
     """
     global CACHED_LEADS
     format_clean = format.lower().strip()
-    use_memory = bool(CACHED_LEADS) and not SERVERLESS and not source   # on Vercel, or for one upload, read the database
+    if ISOLATED_UPLOADS:
+        source = _valid_upload_source(source)
+        if not source:
+            raise HTTPException(status_code=400, detail="Choose an upload first: upload a file, then download its results.")
+    use_memory = bool(CACHED_LEADS) and not ISOLATED_UPLOADS and not source   # on Vercel, or for one upload, read the database
 
     # --- EXCEL: load from memory or SQLite (small-medium datasets) ---
     if format_clean in ('xlsx', 'excel'):

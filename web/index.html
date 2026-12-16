@@ -932,6 +932,21 @@ table { width: 100%; border-collapse: collapse; }
   <div class="toast-region" id="toast-region" aria-live="polite"></div>
 
   <script>
+    // Each upload is stored under its own private label. This browser remembers the label of its last upload, so a refresh
+    // brings back its own results, and a new upload replaces only this browser's previous one (never someone else's).
+    let activeUploadSource = '';   // label of the upload whose results are shown
+    const sourceQuery = () => (activeUploadSource ? '&source=' + encodeURIComponent(activeUploadSource) : '');
+    const UPLOAD_KEY = 'pe_last_upload';
+    function readStoredUpload() {
+      try { return (JSON.parse(localStorage.getItem(UPLOAD_KEY) || 'null') || {}).source || ''; } catch (e) { return ''; }
+    }
+    function storeUpload(source, filename) {
+      try {
+        if (source) localStorage.setItem(UPLOAD_KEY, JSON.stringify({ source: source, filename: filename || '', at: Date.now() }));
+        else localStorage.removeItem(UPLOAD_KEY);
+      } catch (e) {}
+    }
+    activeUploadSource = readStoredUpload();
     let allLeads = [];
     let filteredLeads = [];
     let activeLeadData = null;
@@ -1555,7 +1570,7 @@ table { width: 100%; border-collapse: collapse; }
           try {
             const r = await fetch('/api/lookup-batch', {
               method: 'POST', headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ emails: batch, filename: start.filename, first: i === 0, offset: i })
+              body: JSON.stringify({ emails: batch, filename: start.filename, source: start.source || '', replaces: i === 0 ? readStoredUpload() : '', first: i === 0, offset: i })
             });
             const j = await r.json().catch(() => ({}));
             if (!r.ok) {
@@ -1583,7 +1598,7 @@ table { width: 100%; border-collapse: collapse; }
       try {
         const r = await fetch('/api/lookup-batch/finish', {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ filename: start.filename, stats: start.stats || {}, invalid_count: start.invalid_count || 0, not_found: notFound })
+          body: JSON.stringify({ filename: start.filename, source: start.source || '', stats: start.stats || {}, invalid_count: start.invalid_count || 0, not_found: notFound })
         });
         const j = await r.json().catch(() => ({}));
         if (!r.ok || j.status === 'error') {
@@ -1643,6 +1658,7 @@ table { width: 100%; border-collapse: collapse; }
 
       const formData = new FormData();
       formData.append('file', file);
+      formData.append('replaces', readStoredUpload());
 
       resetEvaluationStepper();
       renderUploadWarnings([]);
@@ -1719,6 +1735,7 @@ table { width: 100%; border-collapse: collapse; }
           if (!data) { resetDropzone(); return; }
         }
         activeUploadSource = data.source || '';
+        if (data.source) storeUpload(data.source, data.filename);
 
         if (data.status === 'success' && data.leads && data.leads.length > 0) {
           allLeads = data.leads;
@@ -1872,7 +1889,7 @@ table { width: 100%; border-collapse: collapse; }
       const savedView = sessionStorage.getItem('scaler_current_view');
 
       // Fetch all evaluated leads from server session
-      fetch('/api/csv-stream/leads')
+      fetch('/api/csv-stream/leads' + (activeUploadSource ? '?source=' + encodeURIComponent(activeUploadSource) : ''))
         .then(res => res.json())
         .then(data => {
           let serverLeads = (data.status === 'success' && data.leads) ? data.leads : [];
@@ -2895,8 +2912,6 @@ table { width: 100%; border-collapse: collapse; }
     }
 
     let totalServerLeadsCount = 0;
-    let activeUploadSource = '';   // set when the results of one upload are read back from the database
-    const sourceQuery = () => (activeUploadSource ? '&source=' + encodeURIComponent(activeUploadSource) : '');
 
     function updateLoadMoreButtonVisibility() {
       const btn = document.getElementById('btn-load-more');

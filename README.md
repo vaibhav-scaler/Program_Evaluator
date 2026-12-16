@@ -128,3 +128,27 @@ With `DATABASE_URL` unset the app keeps using SQLite as before. To go back, remo
 On Vercel, an email-only bulk upload is sent from the page in batches of 200 emails and the results are read back from the database in pages.
 Locally you can try the same flow with `BATCHED_EMAIL_LOOKUP=1`.
 `ENABLE_BULK_INGEST` is not supported with `DATABASE_URL`.
+
+## How long saved leads are kept
+
+Saved leads are deleted automatically once they are old enough:
+
+- bulk uploads (a CSV/XLSX or an email-only file): **7 days** (`RETENTION_BULK_DAYS`)
+- everything else (single lookups, manual entry, CRM): **30 days** (`RETENTION_SINGLE_DAYS`)
+
+The clock restarts each time a lead is saved again. The clean-up runs on its own at most once an hour while the app is in use,
+and can also be called daily: set `CRON_SECRET` and call `/api/maintenance/purge` with the header `Authorization: Bearer <CRON_SECRET>`
+(a Vercel cron job does this). It is on by default with Postgres and on Vercel, and off for a plain local SQLite file unless
+`RETENTION_ENABLED=1`. `/api/storage/status` shows the current rule and the last clean-up.
+
+## Separate results for each upload
+
+On Vercel (or anywhere `BATCHED_EMAIL_LOOKUP=1` is set) every file upload is saved under its own random label, so two people
+uploading at the same time never overwrite each other. The browser remembers the label of its last upload, so a refresh brings
+back its own results, and a new upload replaces only that browser's previous one. A page or download request without a valid
+label returns nothing. There are no user accounts: the label works like a private link, so anyone who holds it can see that upload.
+
+The same lead can sit in several uploads at once; each upload keeps its own copy. To keep the database small, the file uploads
+together are capped at `BULK_LEADS_CAP` leads (default 20,000). When a new upload goes over the cap, the oldest uploads are
+removed first, never the one that was just made. Without batched lookups (a plain local run) the old single "current upload"
+behaviour is unchanged.

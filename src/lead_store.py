@@ -3,6 +3,7 @@ import sqlite3
 import json
 import re
 import datetime
+import time
 from typing import Optional, Dict, Any, List
 
 DATA_DIR = os.getenv("DATA_DIR", os.path.join(os.path.dirname(os.path.dirname(__file__)), 'output'))
@@ -13,6 +14,17 @@ DB_PATH = os.getenv("DATABASE_PATH") or (os.path.join('/tmp', 'leads_store.db') 
 # Without it the app keeps using the local SQLite file exactly as before.
 DATABASE_URL = (os.getenv("DATABASE_URL") or "").strip()
 USE_PG = bool(DATABASE_URL)
+
+# How long saved leads are kept. Bulk uploads are downloaded the same day, so they go sooner than single lookups.
+# On Postgres and on Vercel this is on by default; with a plain local SQLite file it stays off unless RETENTION_ENABLED=1.
+RETENTION_BULK_DAYS = int(os.getenv("RETENTION_BULK_DAYS", "7"))
+RETENTION_SINGLE_DAYS = int(os.getenv("RETENTION_SINGLE_DAYS", "30"))
+_ret_env = os.getenv("RETENTION_ENABLED")
+RETENTION_ENABLED = (_ret_env.strip() == "1") if _ret_env is not None else bool(USE_PG or os.getenv("VERCEL"))
+BULK_LEADS_CAP = int(os.getenv("BULK_LEADS_CAP", "20000"))   # most leads kept from file uploads, oldest upload removed first
+_PURGE_EVERY_SECONDS = 3600          # at most one clean-up per process per hour when it runs on its own
+_last_purge = 0.0
+_last_purge_result: Optional[Dict[str, int]] = None
 
 
 def _pg_sql(sql: str, params):
@@ -149,9 +161,96 @@ def _init_pg():
         conn.close()
 
 
+# An upload from a file (uploaded CSV/XLSX or an email-only lookup) versus everything else (single lookups, CRM, manual entry).
+_BULK_SQL = "(COALESCE(source, '') LIKE 'CSV:%' OR COALESCE(source, '') LIKE 'CSV (Metabase lookup):%' OR COALESCE(source, '') = 'CSV_UPLOAD')"
+
+
+def purge_expired(force: bool = False) -> Optional[Dict[str, int]]:
+    """Deletes saved leads older than the retention period. Returns the counts, or None when retention is off."""
+    global _last_purge, _last_purge_result
+    if not RETENTION_ENABLED:
+        return None
+    now = time.time()
+    if not force and now - _last_purge < _PURGE_EVERY_SECONDS:
+        return _last_purge_result
+    _last_purge = now                       # set first, so a failure is not retried on every call
+    if USE_PG:
+        cutoff = "created_at < now() - (CAST(? AS integer) * interval '1 day')"
+        arg = lambda days: (int(days),)
+    else:
+        cutoff = "created_at < datetime('now', ?)"
+        arg = lambda days: (f"-{int(days)} days",)
+    conn = None
+    try:
+        conn = get_connection()
+        cur = conn.cursor()
+        cur.execute(f"DELETE FROM leads WHERE {_BULK_SQL} AND {cutoff};", arg(RETENTION_BULK_DAYS))
+        bulk = cur.rowcount
+        cur.execute(f"DELETE FROM leads WHERE NOT {_BULK_SQL} AND {cutoff};", arg(RETENTION_SINGLE_DAYS))
+        single = cur.rowcount
+        conn.commit()
+        _last_purge_result = {"bulk_deleted": max(bulk, 0), "single_deleted": max(single, 0)}
+    except Exception as e:
+        try:
+            if conn is not None:
+                conn.rollback()
+        except Exception:
+            pass
+        print(f"Warning: retention clean-up skipped ({str(e)[:160]})")
+        _last_purge_result = None
+    finally:
+        if conn is not None:
+            conn.close()
+    return _last_purge_result
+
+
+def delete_source(source: str) -> int:
+    """Deletes every lead saved under one source label (one upload). Returns how many were removed."""
+    if not source:
+        return 0
+    init_db()
+    conn = get_connection()
+    try:
+        cur = conn.cursor()
+        cur.execute("DELETE FROM leads WHERE source = ?;", (source,))
+        n = cur.rowcount
+        conn.commit()
+        return max(n, 0)
+    finally:
+        conn.close()
+
+
+def enforce_bulk_cap(keep_source: Optional[str] = None, cap: Optional[int] = None) -> int:
+    """Keeps at most `cap` leads from file uploads: removes the oldest whole uploads first, never `keep_source`."""
+    cap = BULK_LEADS_CAP if cap is None else cap
+    if not cap or cap <= 0:
+        return 0
+    init_db()
+    conn = get_connection()
+    deleted = 0
+    try:
+        cur = conn.cursor()
+        cur.execute(f"SELECT source, COUNT(*) AS n, MAX(created_at) AS newest FROM leads WHERE {_BULK_SQL} GROUP BY source ORDER BY MAX(created_at) ASC;")
+        rows = cur.fetchall()
+        total = sum(r["n"] for r in rows)
+        for r in rows:
+            if total <= cap:
+                break
+            if keep_source and r["source"] == keep_source:
+                continue
+            cur.execute("DELETE FROM leads WHERE source = ?;", (r["source"],))
+            total -= r["n"]
+            deleted += r["n"]
+        conn.commit()
+    finally:
+        conn.close()
+    return deleted
+
+
 def init_db():
     if USE_PG:
         _init_pg()
+        purge_expired()
         return
     conn = get_connection()
     cursor = conn.cursor()
@@ -186,6 +285,7 @@ def init_db():
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_leads_phone ON leads(phone);")
     conn.commit()
     conn.close()
+    purge_expired()
 
 def save_evaluated_lead(eval_res: Dict[str, Any], source: str = "CRM_WEBHOOK") -> bool:
     init_db()
@@ -219,6 +319,7 @@ def save_evaluated_lead(eval_res: Dict[str, Any], source: str = "CRM_WEBHOOK") -
             company_type = excluded.company_type,
             previous_org = excluded.previous_org,
             source = excluded.source,
+            created_at = excluded.created_at,
             evaluated_json = excluded.evaluated_json;
     """, (
         lead_id,
@@ -247,6 +348,9 @@ def save_evaluated_lead(eval_res: Dict[str, Any], source: str = "CRM_WEBHOOK") -
     conn.close()
     return True
 
+_UPLOAD_SUFFIX_RE = re.compile(r"#([0-9a-f]{12})$")
+
+
 def bulk_save_evaluated_leads(records: List[Dict[str, Any]], source: str = "CSV_UPLOAD", replace_existing: bool = False) -> int:
     init_db()
     conn = get_connection()
@@ -257,6 +361,10 @@ def bulk_save_evaluated_leads(records: List[Dict[str, Any]], source: str = "CSV_
         cursor.execute("DELETE FROM leads WHERE source LIKE 'CSV:%' OR source LIKE 'CSV (Metabase lookup):%' OR source = 'CSV_UPLOAD';")
         conn.commit()
     
+    # An upload with its own label ("... #<12 hex>") gets its own database rows, even when another upload holds the same
+    # lead: the row key carries the upload's id. Otherwise a second upload of the same email would take over the first one's row.
+    _m = _UPLOAD_SUFFIX_RE.search(source or "")
+    row_suffix = f"#{_m.group(1)}" if _m else ""
     batch = []
     for idx, r in enumerate(records):
         p = r.get('person', {})
@@ -281,7 +389,7 @@ def bulk_save_evaluated_leads(records: List[Dict[str, Any]], source: str = "CSV_
             **_extras(r)
         }
         batch.append((
-            db_key,
+            db_key + row_suffix,
             email,
             email_lower,
             phone,
@@ -308,6 +416,7 @@ def bulk_save_evaluated_leads(records: List[Dict[str, Any]], source: str = "CSV_
         company_type = excluded.company_type,
         previous_org = excluded.previous_org,
         source = excluded.source,
+        created_at = excluded.created_at,
         evaluated_json = excluded.evaluated_json"""
     _COLS = "lead_id, email, email_lower, phone, name, role, experience, education, education_level, company_type, previous_org, source, evaluated_json"
     count = 0
@@ -342,7 +451,7 @@ def find_lead_by_query(query: str, exclude_bulk_csv: bool = False) -> Optional[D
     cursor = conn.cursor()
     q_lower = q.lower()
     
-    where_source = "AND source NOT LIKE 'CSV:%' AND source != 'CSV_UPLOAD'" if exclude_bulk_csv else ""
+    where_source = "AND source NOT LIKE 'CSV:%' AND source NOT LIKE 'CSV (Metabase lookup):%' AND source != 'CSV_UPLOAD'" if exclude_bulk_csv else ""
     order_clause = "ORDER BY CASE WHEN source = 'METABASE_LIVE_LOOKUP' THEN 0 WHEN source = 'CRM_WEBHOOK' THEN 1 ELSE 2 END, created_at DESC LIMIT 1;"
     
     # Helper to return formatted lead with lead_id and source
@@ -460,6 +569,10 @@ def fetch_export_rows(limit: int, offset: int, source: Optional[str] = None) -> 
 def get_storage_info() -> Dict[str, Any]:
     """Which store is in use and how many leads it holds. Never includes the connection string."""
     try:
-        return {"backend": "postgres" if USE_PG else "sqlite", "ok": True, "leads": get_total_leads_count()}
+        info = {"backend": "postgres" if USE_PG else "sqlite", "ok": True, "leads": get_total_leads_count()}
+        info["bulk_leads_cap"] = BULK_LEADS_CAP
+        info["retention"] = ({"enabled": True, "bulk_days": RETENTION_BULK_DAYS, "single_days": RETENTION_SINGLE_DAYS, "last_clean_up": _last_purge_result}
+                             if RETENTION_ENABLED else {"enabled": False})
+        return info
     except Exception as e:
         return {"backend": "postgres" if USE_PG else "sqlite", "ok": False, "error": str(e)[:200]}
