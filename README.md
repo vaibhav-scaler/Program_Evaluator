@@ -152,3 +152,13 @@ The same lead can sit in several uploads at once; each upload keeps its own copy
 together are capped at `BULK_LEADS_CAP` leads (default 20,000). When a new upload goes over the cap, the oldest uploads are
 removed first, never the one that was just made. Without batched lookups (a plain local run) the old single "current upload"
 behaviour is unchanged.
+
+## Large files on Vercel
+
+A serverless host rejects any request over about 4.5 MB, and a wide Metabase export is much bigger than that. When the server
+supports it (`/api/storage/status` shows `"chunked_upload": true`, which is the case on Vercel or with `BATCHED_EMAIL_LOOKUP=1`),
+the page splits a large CSV into parts of at most 5 MB of text and 1,500 rows, on row boundaries and never inside a quoted cell. It
+compresses each part and sends them one after another. The server saves each part under the same upload label and adds up the
+data-quality notes. The 10,000-row limit still applies to the whole file (an upload over it is refused and removed), and the
+page accepts files up to 150 MB in this mode. Excel files are not split, so an Excel file over about 4 MB should be saved as CSV.
+A server that cannot take parts still accepts one request, and the page compresses a CSV over 3 MB first.

@@ -241,34 +241,49 @@ def _count(n: int, singular: str, plural: Optional[str] = None) -> str:
     return f"{n:,} {singular if n == 1 else (plural or singular + 's')}"
 
 
-def _upload_warnings(df: pd.DataFrame, stats: Optional[dict] = None) -> list:
-    """Non-blocking data-quality notes about the uploaded file, shown to the user after evaluation."""
-    warnings = []
+def _upload_warning_counts(df: pd.DataFrame, stats: Optional[dict] = None) -> dict:
+    """Counts behind the non-blocking data-quality notes (kept separate so a file sent in parts can add them up)."""
+    counts = {}
     role_col = find_col(df, _REQUIRED_UPLOAD_COLUMNS['role'])
     exp_col = find_col(df, _EXPERIENCE_COLUMNS)
     if stats:
-        n = stats.get("no_email", 0)
-        if n:
-            warnings.append({"code": "rows_without_email", "count": n,
-                             "message": f"{_count(n, 'row')} without an email {'was' if n == 1 else 'were'} skipped. Leads are identified by their email."})
-        n = stats.get("duplicates", 0)
-        if n:
-            warnings.append({"code": "duplicate_emails", "count": n,
-                             "message": f"{_count(n, 'duplicate email')} {'was' if n == 1 else 'were'} merged. Only the last row for each email is kept."})
+        counts["rows_without_email"] = int(stats.get("no_email", 0))
+        counts["duplicate_emails"] = int(stats.get("duplicates", 0))
     if role_col is not None:
-        n = int(df[role_col].astype(str).str.strip().str.lower().isin(["", "nan", "none", "null"]).sum())
-        if n:
-            warnings.append({"code": "missing_role", "count": n,
-                             "message": f"{_count(n, 'row')} {'has' if n == 1 else 'have'} no role, so the recommendation for {'it' if n == 1 else 'them'} is low confidence."})
+        counts["missing_role"] = int(df[role_col].astype(str).str.strip().str.lower().isin(["", "nan", "none", "null"]).sum())
     if exp_col is not None:
         raw = df[exp_col].astype(str).str.strip()
         plain = raw[raw.str.fullmatch(r"\d+(\.\d+)?")]
-        n = int(((plain.astype(float) >= 6) & (plain.astype(float) <= 480)).sum()) if len(plain) else 0
-        if n:
-            warnings.append({"code": "experience_read_as_months", "count": n,
-                             "message": (f"{_count(n, 'row')} {'has' if n == 1 else 'have'} experience written as a plain number of 6 or more, "
-                                         f"which is read as months (for example, 8 is 8 months). Write 8 years if you mean years.")})
+        counts["experience_read_as_months"] = int(((plain.astype(float) >= 6) & (plain.astype(float) <= 480)).sum()) if len(plain) else 0
+    return counts
+
+
+def _warnings_from_counts(counts: dict) -> list:
+    warnings = []
+    n = counts.get("rows_without_email", 0)
+    if n:
+        warnings.append({"code": "rows_without_email", "count": n,
+                         "message": f"{_count(n, 'row')} without an email {'was' if n == 1 else 'were'} skipped. Leads are identified by their email."})
+    n = counts.get("duplicate_emails", 0)
+    if n:
+        warnings.append({"code": "duplicate_emails", "count": n,
+                         "message": f"{_count(n, 'duplicate email')} {'was' if n == 1 else 'were'} merged. Only the last row for each email is kept."})
+    n = counts.get("missing_role", 0)
+    if n:
+        warnings.append({"code": "missing_role", "count": n,
+                         "message": f"{_count(n, 'row')} {'has' if n == 1 else 'have'} no role, so the recommendation for {'it' if n == 1 else 'them'} is low confidence."})
+    n = counts.get("experience_read_as_months", 0)
+    if n:
+        warnings.append({"code": "experience_read_as_months", "count": n,
+                         "message": (f"{_count(n, 'row')} {'has' if n == 1 else 'have'} experience written as a plain number of 6 or more, "
+                                     f"which is read as months (for example, 8 is 8 months). Write 8 years if you mean years.")})
     return warnings
+
+
+def _upload_warnings(df: pd.DataFrame, stats: Optional[dict] = None) -> list:
+    """Non-blocking data-quality notes about the uploaded file, shown to the user after evaluation."""
+    return _warnings_from_counts(_upload_warning_counts(df, stats))
+
 
 UPLOAD_CHUNK_ROWS = int(os.getenv("UPLOAD_CHUNK_ROWS", "1000"))
 UPLOAD_DISPLAY_LEADS = int(os.getenv("UPLOAD_DISPLAY_LEADS", "2000"))
@@ -477,7 +492,7 @@ async def lookup_batch_finish(payload: dict = Body(...)):
 
 @app.get("/api/storage/status")
 def storage_status():
-    return get_storage_info()
+    return {**get_storage_info(), "chunked_upload": ISOLATED_UPLOADS}
 
 
 @app.api_route("/api/maintenance/purge", methods=["GET", "POST"])
@@ -510,8 +525,22 @@ def upload_job_status(job_id: str):
         return {"status": "processing", "done": job["done"], "total": job["total"], "message": job["message"]}
 
 
+def _gunzip_limited(data: bytes, limit: int) -> bytes:
+    """Unpacks a gzip upload, refusing anything that grows past `limit` bytes (guards against a decompression bomb)."""
+    import zlib
+    d = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    try:
+        out = d.decompress(data, limit + 1)
+    except zlib.error:
+        raise HTTPException(status_code=400, detail="The compressed file could not be read. Please upload the original CSV.")
+    if len(out) > limit or d.unconsumed_tail:
+        raise HTTPException(status_code=413, detail=f"The file is larger than {MAX_UPLOAD_MB} MB once unpacked.")
+    return out
+
+
 @app.post("/api/upload-csv")
-async def upload_csv(file: UploadFile = File(...), replaces: str = Form("")):
+async def upload_csv(file: UploadFile = File(...), replaces: str = Form(""), part: int = Form(-1), parts: int = Form(0),
+                     upload: str = Form(""), carry: str = Form("")):
     """
     Accepts user-uploaded CSV, evaluates all rows dynamically, stores in database, and returns evaluated leads.
     Includes multi-encoding fallback and memory protection.
@@ -519,10 +548,15 @@ async def upload_csv(file: UploadFile = File(...), replaces: str = Form("")):
     global CACHED_LEADS, CACHED_DF
     try:
         contents = await file.read()
+        display_name = file.filename or 'upload'
         if len(contents) > MAX_UPLOAD_MB * 1024 * 1024:
             raise HTTPException(status_code=413, detail=f"File is {len(contents) / (1024 * 1024):.1f} MB, which exceeds the {MAX_UPLOAD_MB} MB limit.")
+        if contents[:2] == b"\x1f\x8b":       # the page compresses large CSVs so they fit a serverless host's request limit
+            contents = await run_in_threadpool(_gunzip_limited, contents, MAX_UPLOAD_MB * 1024 * 1024)
+            if display_name.lower().endswith(".gz"):
+                display_name = display_name[:-3]
         df = None
-        fname = (file.filename or '').lower()
+        fname = display_name.lower()
         if fname.endswith(('.xlsx', '.xls')):
             try:
                 df = pd.read_excel(io.BytesIO(contents))
@@ -561,12 +595,24 @@ async def upload_csv(file: UploadFile = File(...), replaces: str = Form("")):
         if find_col(df, _REQUIRED_UPLOAD_COLUMNS['role']) is None:
             # No role column: the file only identifies leads, so fetch each lead's details from Metabase and recommend for those.
             if BATCHED_LOOKUP:
-                return _prepare_email_batches(df[email_col].tolist(), file.filename or 'upload', stats)
-            return _start_email_lookup_job(df[email_col].tolist(), file.filename or 'upload', stats)
-        upload_warnings = _upload_warnings(df, stats)
+                return _prepare_email_batches(df[email_col].tolist(), display_name, stats)
+            return _start_email_lookup_job(df[email_col].tolist(), display_name, stats)
+        part_counts = _upload_warning_counts(df, stats)
+        part_counts["_rows"] = len(df)          # rows sent in this part, so duplicates that straddle two parts can be counted
+        upload_warnings = _warnings_from_counts(part_counts)
         del contents
-        source_label = _new_upload_source("CSV", file.filename) if ISOLATED_UPLOADS else f"CSV: {file.filename}"
-        old_source = _valid_upload_source(replaces) if ISOLATED_UPLOADS else ""
+        in_parts = part >= 0
+        if in_parts and not (1 <= parts <= 500 and part < parts):
+            raise HTTPException(status_code=400, detail="This page is out of date. Please refresh it and upload the file again.")
+        if in_parts and not ISOLATED_UPLOADS:
+            raise HTTPException(status_code=400, detail="Sending a file in parts is not supported on this server. Upload the whole file.")
+        if in_parts and part > 0:
+            source_label = _valid_upload_source(upload)
+            if not source_label:
+                raise HTTPException(status_code=400, detail="This page is out of date. Please refresh it and upload the file again.")
+        else:
+            source_label = _new_upload_source("CSV", display_name) if ISOLATED_UPLOADS else f"CSV: {display_name}"
+        old_source = _valid_upload_source(replaces) if (ISOLATED_UPLOADS and part <= 0) else ""
         # Evaluate + store in chunks so peak memory stays small (a full 10,000-lead result set is ~400 MB in Python
         # objects, which would not fit a 512 MB instance). Runs in a worker thread so other users are not blocked.
         if old_source and old_source != source_label:
@@ -574,8 +620,28 @@ async def upload_csv(file: UploadFile = File(...), replaces: str = Form("")):
         display_leads, total_count = await run_in_threadpool(
             _evaluate_upload_in_chunks, df, source_label, not ISOLATED_UPLOADS,
             LEADS_PAGE_MAX if ISOLATED_UPLOADS else None)
+        if in_parts:
+            saved_so_far = get_total_leads_count(source_label)
+            if saved_so_far > MAX_UPLOAD_ROWS:          # the row limit applies to the whole file, not to each part
+                await run_in_threadpool(delete_source, source_label)
+                raise HTTPException(status_code=400, detail=f"The file has more than {MAX_UPLOAD_ROWS:,} rows. Please split it into smaller files.")
+        if in_parts and part < parts - 1:
+            # a middle part of a larger file: report what was saved and the counts for the data-quality notes
+            return {"status": "part", "source": source_label, "part": part, "saved": total_count, "counts": part_counts}
         if ISOLATED_UPLOADS:
             await run_in_threadpool(enforce_bulk_cap, source_label)
+        if in_parts:
+            # last part: the totals, the first page and the data-quality notes cover the whole file
+            try:
+                carried = json.loads(carry) if carry else {}
+                carried = {str(k): int(v) for k, v in carried.items()} if isinstance(carried, dict) else {}
+            except (ValueError, TypeError):
+                carried = {}
+            merged = {k: carried.get(k, 0) + part_counts.get(k, 0) for k in set(carried) | set(part_counts)}
+            total_count = get_total_leads_count(source_label)
+            merged["duplicate_emails"] = merged.get("duplicate_emails", 0) + max(0, merged.get("_rows", 0) - total_count)
+            upload_warnings = _warnings_from_counts(merged)
+            display_leads = get_recent_leads(limit=LEADS_PAGE_MAX, offset=0, source=source_label)
         del df
         import gc
         gc.collect()
@@ -587,7 +653,7 @@ async def upload_csv(file: UploadFile = File(...), replaces: str = Form("")):
 
         return {
             "status": "success",
-            "filename": file.filename,
+            "filename": display_name,
             "source": source_label if ISOLATED_UPLOADS else "",
             "total": total_count,
             "displayed": len(initial_leads),

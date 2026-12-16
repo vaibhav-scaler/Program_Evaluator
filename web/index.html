@@ -1646,19 +1646,126 @@ table { width: 100%; border-collapse: collapse; }
       box.style.display = 'block';
     }
 
+    // A serverless host rejects any request over about 4.5 MB, and a wide CSV export is far bigger. Compressing it in the
+    // browser shrinks a CSV roughly 8 to 10 times; the server unpacks it. Excel files are already compressed, so they go as they are.
+    const SERVER_REQUEST_LIMIT = 4.2 * 1024 * 1024;
+    const PART_RAW_BYTES = 5 * 1024 * 1024;          // each part is about this much text before compression
+    const PART_MAX_ROWS = 1500;                      // and at most this many rows, so one request stays well inside the time limit
+
+    // Splits CSV text into parts on row boundaries, never inside a quoted field (a quoted cell can contain line breaks).
+    function splitCsvText(text, maxChars, maxRows = Infinity) {
+      const n = text.length;
+      let inQ = false, headerEnd = -1;
+      for (let i = 0; i < n; i++) {
+        const c = text.charCodeAt(i);
+        if (c === 34) inQ = !inQ;
+        else if (c === 10 && !inQ) { headerEnd = i; break; }
+      }
+      if (headerEnd < 0) return null;
+      const header = text.slice(0, headerEnd + 1).replace(/^\uFEFF/, '');
+      const parts = [];
+      let start = headerEnd + 1, rows = 0;
+      inQ = false;
+      for (let i = start; i < n; i++) {
+        const c = text.charCodeAt(i);
+        if (c === 34) inQ = !inQ;
+        else if (c === 10 && !inQ) {
+          rows++;
+          if ((i + 1 - start) >= maxChars || rows >= maxRows) { parts.push(text.slice(start, i + 1)); start = i + 1; rows = 0; }
+        }
+      }
+      if (start < n && text.slice(start).trim()) parts.push(text.slice(start));
+      return parts.length ? { header, parts } : null;
+    }
+
+    async function readCsvText(file) {
+      const buf = await file.arrayBuffer();
+      try { return new TextDecoder('utf-8', { fatal: true }).decode(buf); }
+      catch (e) { return new TextDecoder('windows-1252').decode(buf); }
+    }
+
+    // Sends a large CSV as several smaller requests. Returns the same object a one-request upload returns, or null after showing an error.
+    async function uploadInParts(file) {
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+      setEvalStage(1, 'active');
+      setEvalProgress(5, `Reading ${file.name}`);
+      const plan = splitCsvText(await readCsvText(file), PART_RAW_BYTES, PART_MAX_ROWS);
+      if (!plan) { notify('Upload failed: the file has no data rows.'); return null; }
+      const total = plan.parts.length;
+      let label = '', carry = {}, last = null;
+      for (let k = 0; k < total; k++) {
+        const blob = new Blob([plan.header, plan.parts[k]], { type: 'text/csv' });
+        let sendFile = blob.size > 256 * 1024 ? await gzipIfLarge(new File([blob], file.name, { type: 'text/csv' }), 0) : new File([blob], file.name, { type: 'text/csv' });
+        if (sendFile.size > SERVER_REQUEST_LIMIT) {
+          notify(`Upload failed: some rows of "${file.name}" are too large to send. Upload only the email column instead.`);
+          return null;
+        }
+        let ok = false, lastErr = '', body = null;
+        for (let attempt = 1; attempt <= 3 && !ok; attempt++) {
+          try {
+            const fd = new FormData();
+            fd.append('file', sendFile);
+            fd.append('replaces', k === 0 ? readStoredUpload() : '');
+            fd.append('part', String(k)); fd.append('parts', String(total));
+            fd.append('upload', label); fd.append('carry', JSON.stringify(carry));
+            const r = await fetch('/api/upload-csv', { method: 'POST', body: fd });
+            body = await r.json().catch(() => ({}));
+            if (!r.ok) {
+              lastErr = body.detail || `HTTP ${r.status}`;
+              if (r.status === 400 || r.status === 413) break;      // retrying will not help
+              await sleep(1500 * attempt);
+              continue;
+            }
+            ok = true;
+          } catch (e) { lastErr = 'could not reach the server'; await sleep(1500 * attempt); }
+        }
+        if (!ok) {
+          setEvalProgress(0, 'Upload error');
+          notify(`Upload stopped after part ${k} of ${total}: ${lastErr}`);
+          return null;
+        }
+        label = body.source || label;
+        Object.entries(body.counts || {}).forEach(([key, v]) => { carry[key] = (carry[key] || 0) + v; });
+        last = body;
+        setEvalStage(2, 'active');
+        setEvalProgress(8 + 88 * ((k + 1) / total), `Evaluated part ${k + 1} of ${total}`);
+      }
+      return last;
+    }
+    async function gzipIfLarge(file, minBytes = 3 * 1024 * 1024) {
+      if (file.size <= minBytes || /\.(xlsx|xls)$/i.test(file.name) || typeof CompressionStream === 'undefined') return file;
+      try {
+        const blob = await new Response(file.stream().pipeThrough(new CompressionStream('gzip'))).blob();
+        return new File([blob], file.name + '.gz', { type: 'application/gzip' });
+      } catch (e) { return file; }
+    }
+
     async function handleFileChosen(event) {
       const file = event.target.files[0];
       if (!file) return;
 
-      if (file.size > 25 * 1024 * 1024) {
-        notify(`File "${file.name}" is ${(file.size / (1024 * 1024)).toFixed(1)} MB, which exceeds the 25 MB limit.\n\nUploads are limited to 10,000 rows per file. Please split larger datasets into separate files.`);
+      // A large CSV goes in several parts when the server supports it (a serverless host limits each request to about 4.5 MB),
+      // so the size limit is then far higher. The 10,000-row limit is the real rule and is enforced by the server.
+      let sendInParts = false;
+      if (file.size > 3 * 1024 * 1024 && !/\.(xlsx|xls)$/i.test(file.name)) {
+        try { sendInParts = !!(await (await fetch('/api/storage/status')).json()).chunked_upload; } catch (e) { sendInParts = false; }
+      }
+      const maxMb = sendInParts ? 150 : 25;
+      if (file.size > maxMb * 1024 * 1024) {
+        notify(`File "${file.name}" is ${(file.size / (1024 * 1024)).toFixed(1)} MB, which exceeds the ${maxMb} MB limit.\n\nUploads are limited to 10,000 rows per file. Please split larger datasets into separate files.`);
         event.target.value = '';
         return;
       }
 
+      const toSend = sendInParts ? file : await gzipIfLarge(file);
+      if (!sendInParts && toSend.size > SERVER_REQUEST_LIMIT) {
+        const mb = (toSend.size / (1024 * 1024)).toFixed(1);
+        notify(`"${file.name}" is still ${mb} MB after compression, which is over this server's limit of about 4 MB per upload.\n\nSave it as a CSV, or upload only the email column (the lead details are then fetched from Metabase), or split it into smaller files.`);
+        event.target.value = '';
+        return;
+      }
       const formData = new FormData();
-      formData.append('file', file);
-      formData.append('replaces', readStoredUpload());
+      if (!sendInParts) { formData.append('file', toSend); formData.append('replaces', readStoredUpload()); }
 
       resetEvaluationStepper();
       renderUploadWarnings([]);
@@ -1708,21 +1815,27 @@ table { width: 100%; border-collapse: collapse; }
       }, 250);
 
       try {
-        const res = await fetch('/api/upload-csv', { method: 'POST', body: formData });
-        clearInterval(progressTimer);
         let data = {};
-        try {
-          data = await res.json();
-        } catch (jsonErr) {
-          data = { detail: `HTTP ${res.status}: ${res.statusText || 'Server Error'}` };
-        }
+        if (sendInParts) {
+          clearInterval(progressTimer);
+          data = await uploadInParts(file);
+          if (!data) { resetDropzone(); return; }
+        } else {
+          const res = await fetch('/api/upload-csv', { method: 'POST', body: formData });
+          clearInterval(progressTimer);
+          try {
+            data = await res.json();
+          } catch (jsonErr) {
+            data = { detail: res.status === 413 ? 'The file is too large for this server (about 4 MB per upload). Save it as a CSV, upload only the email column, or split it.' : `HTTP ${res.status}: ${res.statusText || 'Server Error'}` };
+          }
 
-        if (!res.ok) {
-          const errDetail = data?.detail || `HTTP ${res.status}: ${res.statusText}`;
-          setEvalProgress(0, `Upload error: ${errDetail}`);
-          resetDropzone();
-          notify('Upload failed: ' + errDetail);
-          return;
+          if (!res.ok) {
+            const errDetail = data?.detail || `HTTP ${res.status}: ${res.statusText}`;
+            setEvalProgress(0, `Upload error: ${errDetail}`);
+            resetDropzone();
+            notify('Upload failed: ' + errDetail);
+            return;
+          }
         }
 
         if (data.status === 'processing' && data.job_id) {
